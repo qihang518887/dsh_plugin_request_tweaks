@@ -1,38 +1,47 @@
-# dsh_plugin_strip_time_context
+# DSH Request Tweaks · 请求调节
 
-DeepSeek Harness（DSH）插件：在 DSH 设置页中开关 time-context 时间提醒过滤，并让 DSH 跟随 Windows 系统代理。
+在 DeepSeek Harness 的同一个设置页里，限制多图请求的大小、过滤自动时间提示，或让 DSH 跟随 Windows 系统代理。三项功能可以独立使用。
 
-## 功能
+## 安装与升级
 
-- **过滤时间提示**：移除 DSH 自动注入到模型输入中的 `time-context` `<system-reminder>` 时间读数。对所有 Agent 和预设（standard、chat、PTC、minimal、Creator、ops-ptc 等）生效；只过滤 `source.kind === 'time-context'` 的消息，不改用户消息、工具结果、运行时上下文、技能目录或系统消息。修改后从下一步开始生效，不重写会话历史。
-- **跟随 Windows 系统代理**：每 2 秒读取当前用户的 Windows 手动代理设置（`ProxyEnable` / `ProxyServer`）。系统代理打开且代理端点可连接时，DSH 通过同一代理访问网络；系统代理关闭或端点不可达时自动改为直连；系统代理重新打开后自动恢复走代理。无需重启 DSH。
+1. [下载源码](https://github.com/qihang518887/dsh_plugin_request_tweaks/archive/refs/heads/main.zip)并解压，或克隆本仓库。
+2. 打开 DSH 的 **插件 → 添加插件**，选择包含 `package.json` 的仓库根目录。
+3. 在 **设置 → 请求调节** 中配置。
 
-## 设置入口
+从旧版「时间提示与系统代理」升级时，插件标识仍为 `@local/strip-time-context`，无需迁移已有设置。新版图片预算默认全部留空。
 
-DSH 左下角账号菜单 → **设置** → **时间提示与系统代理**（Windows 版界面）。
+## 图片预算
 
-| 设置项 | 默认 | 说明 |
-| --- | --- | --- |
-| 过滤时间提示 | 开 | 是否过滤自动注入的 `time-context` 时间提醒 |
-| 跟随 Windows 系统代理 | 关 | 是否按 Windows 系统代理开关自动切换 DSH 的代理/直连 |
+三项设置统一作用于所有 **pi-ai** 路由，不需要逐个选择提供商或模型。修改后保存，从下一次请求开始生效。清空任意一项再保存，即可让该项恢复使用各路由自己的值，不改写提供商配置。
 
-两项设置都保存在当前 profile 的插件配置中，重启 DSH 后保持。
+| 设置 | 限制什么 | 示例值 |
+| --- | --- | ---: |
+| 图片总预算 | 单次请求中全部图片的 Base64 数据量，不是整个请求体大小 | 8 MiB |
+| 最大图片数量 | 图片出现次数；同一张图出现两次也计两次 | 20 次 |
+| 最大边长 | 单张图片较长一边的像素数，等比例缩放 | 1536 px |
 
-## 实现说明
+上表是示例，不是默认值。只想减小多图请求时，可以先只填总预算，保留另外两项为空。DSH 仍会按原生规则分配单图预算、缩放图片和卸载历史图片。例如总预算为 8 MiB、分摊除数为 20 时，单图在 Base64 编码前的分摊上限约为 307 KiB，模型还可能有更低的限制。
 
-`time-context` 不是可开关的独立插件，而是官方预设里的子插件。本插件不改动预设的插件清单，而是在每次 `agent/pre-step` 决策提交前按稳定标记 `source.kind === 'time-context'` 过滤注入的时间读数，因此官方更新不会覆盖它。
+**注意：** 较低的预算可能让截图小字变模糊，或使旧图片更早从模型上下文中卸载。调高预算不会自动恢复已卸载的图片，需要时请重新发送。
 
-DSH 本身只在启动 profile 时安装一次全局 HTTP 代理 dispatcher，运行中不会感知系统代理的开关。本插件的 Host 部分在运行时读取 Windows 系统代理解析出 `http`/`https` 代理，并调用 DSH 安装包自带的 `@deepseek-ai/dsh-http-proxy` 的 `installProxyFromEnvironment` 分层安装代理或直连 dispatcher；关闭“跟随 Windows 系统代理”或卸载插件时恢复启动时的状态。
+通过 pi-ai 接入的 OpenAI Responses、Anthropic 等路由适用。使用原生 DeepSeek Messages 适配器的 DeepSeek API / Account 不受影响。
 
-## 安装
+## 时间提示与代理
 
-通过 DSH 插件管理器（**插件 → 添加插件**）添加本仓库目录；安装后打开“设置 → 时间提示与系统代理”即可配置。
+- **过滤时间提示（默认开启）**：只过滤 DSH 自动注入的 `time-context` 时间读数，不删除用户消息中的日期或时间，不重写会话历史。
+- **跟随 Windows 系统代理（默认关闭）**：每 2 秒检查一次系统手动代理。开启跟随后，如果系统代理关闭或端点不可达，DSH 会**改为直连**；代理恢复后自动切回。关闭跟随则恢复 DSH 启动时的代理状态。
 
-## 兼容性与限制
+代理跟随支持 Windows 手动 HTTP/HTTPS 代理，不处理 PAC、仅 SOCKS 的配置或系统绕过列表。切换时在途请求可能失败。插件不修改 Windows 设置。
 
-- 已在 DSH `0.3.0-rc.4` / Windows 上验证。
-- 系统代理跟随仅支持 Windows。读取的是 Windows“设置 → 网络和 Internet → 代理”中的手动代理；`ProxyServer` 支持单一地址和 `http=…;https=…` 分协议写法。
-- 仅配置 PAC 脚本（`AutoConfigURL`）或仅配置 SOCKS 代理时不会生效，保持直连；系统 `ProxyOverride` 绕过列表未额外应用（DSH 自带 loopback 绕过）。
-- 代理设置作用于 DSH Host 进程及其启动的子进程；不会修改 Windows 系统代理，也不会覆盖拥有独立 dispatcher 的 worker 线程。
-- 代理与直连切换的瞬间，正在进行中的请求可能失败一次，下一轮探测后恢复。
-- 动态代理依赖 DSH 安装目录中的内部代理库 `@deepseek-ai/dsh-http-proxy`；若未来 DSH 大版本修改该内部接口，可能需要相应调整。
+## 兼容性与验证
+
+图片预算使用 DSH `0.3.0-rc.4` 的内部接口 `ctx.llm.adapters` 和 `PiAiAdapter.config.profiles`，停用插件时恢复原访问器。代理跟随依赖 DSH 自带的 `@deepseek-ai/dsh-http-proxy`。升级 DSH 后，内部接口可能变化；图片适配器未通过兼容性检查时会跳过覆盖并记录警告。
+
+在 Windows 的 DSH 终端中，从仓库根目录运行合成测试：
+
+```powershell
+$env:ELECTRON_RUN_AS_NODE = '1'
+& $env:DSH_NODE_EXECUTABLE --test tests/image-budget.test.mjs
+```
+
+测试使用已安装的 pi-ai 适配器、合成路由和模拟图片，检查预算生效、恢复继承、卸载清理和设置表单，不发送真实模型请求。

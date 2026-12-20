@@ -1,19 +1,20 @@
 {
   "name": "@local/strip-time-context",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "engines": {
     "dsh": "^0.3.0-rc.3"
   },
   "type": "module",
-  "description": "Filter DSH's injected time-context reminders and optionally follow the Windows system proxy.",
+  "description": "DSH Request Tweaks: control pi-ai image budgets, filter time reminders and follow the Windows system proxy.",
+  "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "pi-ai", "image-budget", "windows-proxy", "time-context"],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/qihang518887/dsh_plugin_strip_time_context.git"
+    "url": "git+https://github.com/qihang518887/dsh_plugin_request_tweaks.git"
   },
-  "homepage": "https://github.com/qihang518887/dsh_plugin_strip_time_context#readme",
+  "homepage": "https://github.com/qihang518887/dsh_plugin_request_tweaks#readme",
   "bugs": {
-    "url": "https://github.com/qihang518887/dsh_plugin_strip_time_context/issues"
+    "url": "https://github.com/qihang518887/dsh_plugin_request_tweaks/issues"
   },
   "exports": {
     ".": "./index.js",

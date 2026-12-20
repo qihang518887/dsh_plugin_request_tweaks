@@ -74,7 +74,203 @@ export const Config = z.object({
   stripTimeContext: z.boolean().default(true).volatile(),
   /** Follow the Windows system proxy: use it when enabled and reachable, connect directly otherwise. */
   proxyEnabled: z.boolean().default(false).volatile(),
+  /** Runtime-only pi-ai request image total budget, in MiB. Empty inherits each route's native value. */
+  imageBudgetMiB: z.number().min(0.001).max(8589934591).volatile(),
+  /** Runtime-only maximum retained image occurrences for pi-ai routes. Empty inherits the route value. */
+  imageMaxImages: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).volatile(),
+  /** Runtime-only maximum image edge, in pixels, for pi-ai routes. Empty inherits the model metadata. */
+  imageMaxDimension: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).volatile(),
 })
+
+const MIB = 1024 * 1024
+
+/** Read a Config field whether it is a live Volatile ref or a plain value. */
+function liveValue(value) {
+  return value !== null && typeof value === 'object' && typeof value.get === 'function'
+    ? value.get()
+    : value
+}
+
+/**
+ * Normalize the three optional settings into the native pi-ai field values.
+ * @param config - plugin Config (Volatile refs) or a plain settings object.
+ * @returns `{ totalBytes, maxImages, maxDimension }` containing only active overrides.
+ */
+export function resolveImageBudgetOverrides(config) {
+  const overrides = {}
+  const mib = liveValue(config?.imageBudgetMiB)
+  if (typeof mib === 'number' && Number.isFinite(mib)) {
+    const totalBytes = Math.round(mib * MIB)
+    if (Number.isSafeInteger(totalBytes) && totalBytes > 0) overrides.totalBytes = totalBytes
+  }
+  const maxImages = liveValue(config?.imageMaxImages)
+  if (Number.isSafeInteger(maxImages) && maxImages > 0) overrides.maxImages = maxImages
+  const maxDimension = liveValue(config?.imageMaxDimension)
+  if (Number.isSafeInteger(maxDimension) && maxDimension > 0) overrides.maxDimension = maxDimension
+  return overrides
+}
+
+/**
+ * Copy pi-ai route profiles with only the three supported image-budget
+ * overrides. The native profiles and the native config remain untouched.
+ * @param profiles - profiles returned by the installed PiAiAdapter.
+ * @param overrides - normalized overrides from {@link resolveImageBudgetOverrides}.
+ * @param report - optional diagnostic sink for a route that cannot accept the total budget.
+ * @returns the native Map when no override applies, otherwise a new Map for the affected routes.
+ */
+export function applyImageBudgetOverrides(profiles, overrides, report) {
+  if (!(profiles instanceof Map)) return profiles
+  if (overrides.totalBytes === undefined
+    && overrides.maxImages === undefined
+    && overrides.maxDimension === undefined) return profiles
+  let changed = false
+  const next = new Map(profiles)
+  for (const [provider, profile] of profiles) {
+    if (profile === null || typeof profile !== 'object') continue
+    const copy = { ...profile }
+    let routeChanged = false
+    if (overrides.totalBytes !== undefined) {
+      const count = profile.requestImageBudgetCount
+      if (Number.isSafeInteger(count) && count > 0 && overrides.totalBytes >= count * 4) {
+        copy.maxRequestImageBytes = overrides.totalBytes
+        routeChanged = true
+      } else {
+        report?.(provider, overrides.totalBytes)
+      }
+    }
+    if (overrides.maxImages !== undefined) {
+      copy.maxRequestImages = overrides.maxImages
+      if (typeof profile.imageOffloadCountQuantum === 'number'
+        && profile.imageOffloadCountQuantum > overrides.maxImages) {
+        copy.imageOffloadCountQuantum = overrides.maxImages
+      }
+      routeChanged = true
+    }
+    if (overrides.maxDimension !== undefined) {
+      copy.requestImageMaxDimension = overrides.maxDimension
+      routeChanged = true
+    }
+    if (routeChanged) {
+      next.set(provider, copy)
+      changed = true
+    }
+  }
+  return changed ? next : profiles
+}
+
+function imageBudgetKey(overrides) {
+  if (overrides.totalBytes === undefined
+    && overrides.maxImages === undefined
+    && overrides.maxDimension === undefined) return ''
+  return `${overrides.totalBytes ?? ''}|${overrides.maxImages ?? ''}|${overrides.maxDimension ?? ''}`
+}
+
+/**
+ * Install runtime-only overrides on the installed pi-ai adapter instances.
+ * This is intentionally limited to the verified PiAiAdapter shape: its
+ * `config.profiles` accessor is the single source used by native resizing,
+ * budget checks, offload counting, pricing, and prepared calls. No network
+ * interception or persistent provider configuration is involved.
+ * @param ctx - Cordis context carrying `llm`.
+ * @param config - plugin Config with live Volatile refs.
+ * @param report - warning sink for unavailable or incompatible routes.
+ * @returns disposer restoring every wrapped accessor.
+ */
+export function installImageBudgetOverrides(ctx, config, report) {
+  const llm = ctx?.get?.('llm') ?? ctx?.llm
+  if (llm === null || typeof llm !== 'object' || !(llm.adapters instanceof Map)) {
+    report('image budget overrides are unavailable: the installed DSH does not expose the pi-ai adapter registry')
+    return () => {}
+  }
+  const records = new Map()
+  const warned = new Set()
+  const incompatible = new WeakSet()
+  const warnIncompatible = (provider, totalBytes) => {
+    const key = `${provider}|${totalBytes}`
+    if (warned.has(key)) return
+    warned.add(key)
+    report(`image total budget ${totalBytes} bytes cannot be applied to route "${provider}" without violating its fixed allocation divisor; keeping the route's native total budget`)
+  }
+  const restore = (adapter, record) => {
+    try {
+      if (adapter.config?.profiles === record.wrapped) adapter.config.profiles = record.original
+    } catch (error) {
+      report(`could not restore the pi-ai profile accessor: ${errorMessage(error)}`)
+    }
+  }
+  const warnIncompatibleAdapter = (adapter) => {
+    if (incompatible.has(adapter)) return
+    incompatible.add(adapter)
+    report('image budget overrides skipped an incompatible pi-ai adapter; its native image budgets are unchanged')
+  }
+  const refresh = () => {
+    const active = new Set()
+    for (const registration of llm.adapters.values()) {
+      if (registration?.adapter !== null && typeof registration?.adapter === 'object') active.add(registration.adapter)
+    }
+    for (const [adapter, record] of records) {
+      if (active.has(adapter)) continue
+      restore(adapter, record)
+      records.delete(adapter)
+    }
+    for (const adapter of active) {
+      if (records.has(adapter)) continue
+      const options = adapter?.config
+      const namedPiAi = adapter?.constructor?.name === 'PiAiAdapter'
+      if (!namedPiAi) {
+        // A future bundle may rename the class; warn only when it still looks
+        // like the pi-ai adapter rather than for unrelated adapters.
+        if (options !== null && typeof options === 'object'
+          && typeof options.profiles === 'function'
+          && typeof options.resolveApiKey === 'function') warnIncompatibleAdapter(adapter)
+        continue
+      }
+      if (options?.profiles?.__stripTimeContextImageBudget === true) continue
+      if (
+        typeof adapter.prepareCall !== 'function'
+        || typeof adapter.streamWithSnapshot !== 'function'
+        || typeof adapter.imageRequestTarget !== 'function'
+        || options === null || typeof options !== 'object'
+        || typeof options.profiles !== 'function'
+        || typeof options.resolveApiKey !== 'function'
+        || typeof adapter.current !== 'function') {
+        warnIncompatibleAdapter(adapter)
+        continue
+      }
+      const record = { original: options.profiles, wrapped: undefined }
+      const wrapped = function wrappedPiAiProfiles() {
+        const native = record.original.call(options)
+        const overrides = resolveImageBudgetOverrides(config)
+        const key = imageBudgetKey(overrides)
+        if (key === '') return native
+        if (record.native === native && record.key === key) return record.result
+        const result = applyImageBudgetOverrides(native, overrides, warnIncompatible)
+        record.native = native
+        record.key = key
+        record.result = result
+        return result
+      }
+      wrapped.__stripTimeContextImageBudget = true
+      record.wrapped = wrapped
+      try {
+        options.profiles = wrapped
+        records.set(adapter, record)
+      } catch (error) {
+        report(`image budget overrides are unavailable for a pi-ai adapter: ${errorMessage(error)}`)
+      }
+    }
+  }
+  refresh()
+  const off = ctx.on?.('llm/adapters-updated', refresh)
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    if (typeof off === 'function') off()
+    for (const [adapter, record] of records) restore(adapter, record)
+    records.clear()
+  }
+}
 
 function stripTimeContext(decision) {
   if (decision.kind === 'reject') return decision
@@ -240,6 +436,17 @@ export function apply(ctx, config) {
     ctx.logger?.warn?.(`strip-time-context: ${message}`)
   }
 
+  // Image budget overrides are runtime-only and target only the installed
+  // pi-ai adapter's profile accessor. Attach lazily so this plugin keeps
+  // working when the llm service is absent or not yet loaded, and let the
+  // adapter-updated event pick up adapters registered later.
+  let disposeImageBudgetOverrides = () => {}
+  const offLlm = ctx.inject(['llm'], (child) => {
+    const dispose = installImageBudgetOverrides(child, config, report)
+    disposeImageBudgetOverrides = dispose
+    child.effect(() => dispose, 'strip-time-context: image budget overrides')
+  })
+
   const loadProxyLib = async () => {
     if (proxyLib === undefined) {
       proxyLib = await import(proxyLibUrl)
@@ -389,6 +596,8 @@ export function apply(ctx, config) {
   return async () => {
     stopped = true
     offCreated()
+    await offLlm?.dispose?.()
+    disposeImageBudgetOverrides()
     if (timer !== undefined) clearInterval(timer)
     for (const dispose of agentDisposers.values()) dispose()
     agentDisposers.clear()
