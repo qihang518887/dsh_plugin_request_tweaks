@@ -44,8 +44,10 @@ window.__ModuleLoader__.load({
       imageUnitTimes: '次',
       imageInherited: '继承值',
       imageSave: '保存图片预算',
+      imageResetNative: '恢复原生',
       imageSaving: '保存中…',
       imageSaved: '已保存，之后的请求生效',
+      imageNativeSaved: '已恢复原生图片预算',
       imageNoChanges: '没有需要保存的更改',
       imageInvalidMiB: '请输入大于等于 0.001 的 MiB 数值，或留空继承。',
       imageInvalidInteger: '请输入正整数，或留空继承。',
@@ -82,8 +84,10 @@ window.__ModuleLoader__.load({
       imageUnitTimes: 'times',
       imageInherited: 'Inherited',
       imageSave: 'Save image budget',
+      imageResetNative: 'Restore native',
       imageSaving: 'Saving…',
       imageSaved: 'Saved; applies to later requests',
+      imageNativeSaved: 'Native image budgets restored',
       imageNoChanges: 'No changes to save',
       imageInvalidMiB: 'Enter a MiB value of at least 0.001, or leave empty to inherit.',
       imageInvalidInteger: 'Enter a positive integer, or leave empty to inherit.',
@@ -127,6 +131,11 @@ window.__ModuleLoader__.load({
         padding: '6px 12px', fontSize: '13px', lineHeight: '20px', fontWeight: 500, border: 0, borderRadius: '6px',
         background: 'var(--dsw-alias-brand-primary, #2f6fed)', color: 'var(--dsw-alias-label-primary-foreground, #ffffff)',
         cursor: 'pointer',
+      },
+      secondaryButton: {
+        padding: '5px 11px', fontSize: '13px', lineHeight: '20px', fontWeight: 500, borderRadius: '6px',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35))',
+        background: 'transparent', color: 'inherit', cursor: 'pointer',
       },
       fields: { display: 'flex', flexDirection: 'column', gap: '12px' },
     }
@@ -236,6 +245,32 @@ window.__ModuleLoader__.load({
         else { setImageTouched(true); setImageFailed(true); setImageMessage('writeFailed') }
       }
 
+      const restoreNativeImages = async () => {
+        if (!ready || imageBusy) return
+        const previousDrafts = drafts
+        setDrafts({ imageBudgetMiB: '', imageMaxImages: '', imageMaxDimension: '' })
+        const ops = imageFields
+          .filter((field) => typeof snapshot?.user?.[field] === 'number')
+          .map((field) => ({ op: 'unset', path: [field] }))
+        if (ops.length === 0) {
+          setImageTouched(false)
+          setImageMessage('imageNativeSaved')
+          setImageFailed(false)
+          return
+        }
+        setImageBusy(true); setImageFailed(false); setImageMessage(null)
+        setImageTouched(false)
+        let ok = false
+        try {
+          ok = await mutate(ops)
+        } catch (_error) {
+          // A transport failure leaves the accepted value in place; reported below.
+        }
+        setImageBusy(false)
+        if (ok) { setImageTouched(false); setImageMessage('imageNativeSaved') }
+        else { setDrafts(previousDrafts); setImageTouched(true); setImageFailed(true); setImageMessage('writeFailed') }
+      }
+
       const imageInput = (field, label, hint, placeholder, unit, mode) => h('div', { style: styles.field },
         h('label', { style: styles.fieldLabel, htmlFor: `stc-${field}` }, t(label)),
         h('div', { style: styles.fieldRow },
@@ -312,6 +347,14 @@ window.__ModuleLoader__.load({
                 cursor: !ready || imageBusy ? 'default' : 'pointer',
               },
             }, imageBusy ? t('imageSaving') : t('imageSave')),
+            h('button', {
+              type: 'button', disabled: !ready || imageBusy, onClick: () => { void restoreNativeImages() },
+              style: {
+                ...styles.secondaryButton,
+                opacity: !ready || imageBusy ? 0.5 : 1,
+                cursor: !ready || imageBusy ? 'default' : 'pointer',
+              },
+            }, t('imageResetNative')),
             imageMessage !== null
               ? h('span', { role: imageFailed ? 'alert' : 'status', style: imageFailed ? styles.error : styles.success }, t(imageMessage))
               : null,

@@ -19,7 +19,7 @@ function findInstallRoot() {
   for (const candidate of candidates) {
     if (fs.existsSync(path.join(candidate, 'schemastery', 'lib', 'index.mjs'))) return candidate
   }
-  throw new Error('Set DSH_NODE_EXECUTABLE / DSH_INSTALL_DIR to a DSH 0.3.0-rc.4 installation before running these tests')
+  throw new Error('Set DSH_NODE_EXECUTABLE / DSH_INSTALL_DIR to a supported DSH installation before running these tests')
 }
 
 const installRoot = findInstallRoot()
@@ -37,6 +37,32 @@ const writeVolatile = (config, field, value) => {
   const symbol = Object.getOwnPropertySymbols(config[field]).find((item) => item.description === 'cosmokit.volatile.write')
   assert.ok(symbol, `volatile write symbol for ${field}`)
   config[field][symbol](value)
+}
+
+// Mirror Loader's volatile commit: update stable refs first, then emit on the
+// plugin's own fiber context so only that instance's listeners receive it.
+function commitVolatile(wrapper, field, value) {
+  const entries = typeof field === 'string' ? [[field, value]] : Object.entries(field)
+  for (const [name, next] of entries) writeVolatile(wrapper.holder.config, name, next)
+  const fiberCtx = wrapper.fiber.ctx
+  const self = Object.create(fiberCtx)
+  self[Context.filter] = (owner) => owner.fiber === fiberCtx.fiber
+  fiberCtx.emit(self, 'loader/volatile-update', entries.map(([name]) => [name]))
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function eventually(check, message) {
+  for (let i = 0; i < 100; i++) {
+    if (check()) return
+    await delay(2)
+  }
+  assert.ok(check(), message)
+}
+
+function adapterListenerCount(ctx) {
+  const hooks = Array.from(ctx.events._hooks['llm/adapters-updated'] ?? [])
+  return hooks.filter((hook) => !hook.removed).length
 }
 
 async function createLlm() {
@@ -138,6 +164,15 @@ test('compatibility checks skip malformed registries and adapters instead of fai
   const messages = []
   const report = (message) => messages.push(message)
 
+  // All-empty overrides (plain values or Volatile refs) never touch ctx or llm.
+  let touched = false
+  const untouchedCtx = new Proxy({}, {
+    get() { touched = true; throw new Error('ctx touched while all image budgets are empty') },
+  })
+  plugin.installImageBudgetOverrides(untouchedCtx, {}, report)()
+  plugin.installImageBudgetOverrides(untouchedCtx, plugin.Config({}), report)()
+  assert.equal(touched, false)
+
   const missing = plugin.installImageBudgetOverrides({ get: () => ({ adapters: null }), on: () => () => {} }, { imageMaxImages: 2 }, report)
   assert.equal(typeof missing, 'function')
   assert.match(messages.at(-1), /does not expose the pi-ai adapter registry/)
@@ -183,7 +218,7 @@ test('compatibility checks skip malformed registries and adapters instead of fai
   disposeFrozen()
 })
 
-test('installed pi-ai adapter applies native resize, byte and occurrence budgets; clearing and unloading restore inheritance', async (t) => {
+test('pi-ai overrides attach only when non-empty, leave blank fields native, and restore immediately when cleared', async (t) => {
   const { ctx, llmFiber } = await createLlm()
   let wrapper
   let dsFiber
@@ -215,10 +250,13 @@ test('installed pi-ai adapter applies native resize, byte and occurrence budgets
   assert.equal(betaBefore.requestImageMaxDimension, 1600)
   assert.equal('requestImageMaxDimension' in alphaBefore, false)
 
-  const nativeAlphaTarget = { width: 2364, height: 1773, maxImageBytes: 786432, imageTargetBytes: 786432 }
-  const nativeBetaTarget = { width: 1600, height: 1200, maxImageBytes: 1048576, imageTargetBytes: 1048576 }
-  assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), nativeAlphaTarget)
-  assert.deepEqual(ctx.llm.imageRequestTarget('beta', 'm1', ref), nativeBetaTarget)
+  // Read native targets from the installed version instead of hardcoding
+  // version-specific default dimensions (e.g. 2364x1773 vs 2000x1500).
+  const nativeAlphaTarget = ctx.llm.imageRequestTarget('alpha', 'm1', ref)
+  const nativeBetaTarget = ctx.llm.imageRequestTarget('beta', 'm1', ref)
+  assert.ok(nativeAlphaTarget.width > 0 && nativeAlphaTarget.height > 0)
+  assert.equal(nativeBetaTarget.width, 1600)
+  const baselineListeners = adapterListenerCount(ctx)
 
   // A native Messages route in the same registry must stay outside this pi-ai setting.
   dsFiber = ctx.plugin({
@@ -235,8 +273,64 @@ test('installed pi-ai adapter applies native resize, byte and occurrence budgets
   const deepseekBefore = ctx.llm.imageRequestTarget('deepseek', 'deepseek-chat', ref)
   assert.deepEqual(deepseekBefore, { width: 1512, height: 1134, maxImageBytes: 33554432, imageTargetBytes: 2097152 })
 
-  wrapper = await mountPlugin(ctx, { imageBudgetMiB: 2, imageMaxImages: 3, imageMaxDimension: 500 })
-  const cfg = wrapper.holder.config
+  // All three empty at startup: native function untouched and no adapter listener.
+  wrapper = await mountPlugin(ctx, {})
+  assert.equal(adapter.config.profiles, nativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
+
+  // Unrelated volatile changes while all image fields stay empty stay detached.
+  commitVolatile(wrapper, 'stripTimeContext', false)
+  assert.equal(adapter.config.profiles, nativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
+
+  // Setting one field attaches; the other two remain native on every route.
+  commitVolatile(wrapper, 'imageMaxDimension', 640)
+  await eventually(() => adapter.config.profiles !== nativeProfiles, 'override wrapper was not attached')
+  assert.ok(adapterListenerCount(ctx) > baselineListeners)
+  const wrappedOnce = adapter.config.profiles
+  assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), { ...nativeAlphaTarget, width: 640, height: 480 })
+  assert.deepEqual(ctx.llm.imageRequestTarget('beta', 'm1', ref), { ...nativeBetaTarget, width: 640, height: 480 })
+  assert.equal(adapter.config.profiles().get('beta').maxRequestImageBytes, 30 * MIB)
+  assert.equal(adapter.config.profiles().get('beta').maxRequestImages, 30)
+
+  // Changing active overrides reuses the single wrapper; clearing one of two keeps the other.
+  commitVolatile(wrapper, 'imageMaxDimension', 640)
+  assert.equal(adapter.config.profiles, wrappedOnce)
+  commitVolatile(wrapper, 'imageMaxImages', 4)
+  assert.equal(adapter.config.profiles, wrappedOnce)
+  assert.equal(adapter.config.profiles().get('alpha').maxRequestImages, 4)
+  assert.equal(adapter.config.profiles().get('alpha').imageOffloadCountQuantum, 4)
+  commitVolatile(wrapper, 'imageMaxDimension', undefined)
+  assert.equal(adapter.config.profiles, wrappedOnce)
+  assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), nativeAlphaTarget)
+  assert.equal(adapter.config.profiles().get('alpha').maxRequestImages, 4)
+
+  // Clearing the last field restores the exact original function and listener synchronously.
+  commitVolatile(wrapper, 'imageMaxImages', undefined)
+  assert.equal(adapter.config.profiles, nativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
+  assert.equal(adapter.current().profiles, nativeProfiles())
+  assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), nativeAlphaTarget)
+
+  // Rapid set -> clear -> set in one tick never stacks wrappers or leaks listeners.
+  commitVolatile(wrapper, 'imageMaxDimension', 720)
+  commitVolatile(wrapper, 'imageMaxDimension', undefined)
+  commitVolatile(wrapper, 'imageMaxDimension', 720)
+  await eventually(() => adapter.config.profiles !== nativeProfiles, 'rapid re-attach did not wrap')
+  const rapidWrapped = adapter.config.profiles
+  await delay(20)
+  assert.equal(adapter.config.profiles, rapidWrapped)
+  assert.equal(adapterListenerCount(ctx), baselineListeners + 1)
+  commitVolatile(wrapper, 'imageMaxDimension', undefined)
+  assert.equal(adapter.config.profiles, nativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
+  await delay(20)
+  assert.equal(adapter.config.profiles, nativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
+
+  // Apply the three budgets together to exercise native resize, byte and occurrence budgets.
+  commitVolatile(wrapper, { imageBudgetMiB: 2, imageMaxImages: 3, imageMaxDimension: 500 })
+  await eventually(() => adapter.config.profiles !== nativeProfiles, 'three-field override was not attached')
   assert.notEqual(adapter.config.profiles, nativeProfiles)
   assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), { width: 500, height: 375, maxImageBytes: 78642, imageTargetBytes: 78642 })
   assert.deepEqual(ctx.llm.imageRequestTarget('beta', 'm1', ref), { width: 500, height: 375, maxImageBytes: 78642, imageTargetBytes: 78642 })
@@ -309,13 +403,14 @@ test('installed pi-ai adapter applies native resize, byte and occurrence budgets
   })
 
   // Clearing each field individually falls back to its native value without writing a default.
-  writeVolatile(cfg, 'imageBudgetMiB', undefined)
+  commitVolatile(wrapper, 'imageBudgetMiB', undefined)
   assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), { width: 500, height: 375, maxImageBytes: 786432, imageTargetBytes: 786432 })
   assert.equal(adapter.config.profiles().get('alpha').maxRequestImages, 3)
-  writeVolatile(cfg, 'imageMaxDimension', undefined)
-  assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), { width: 2364, height: 1773, maxImageBytes: 786432, imageTargetBytes: 786432 })
+  commitVolatile(wrapper, 'imageMaxDimension', undefined)
+  assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), { ...nativeAlphaTarget })
   assert.equal(adapter.config.profiles().get('alpha').maxRequestImages, 3)
-  writeVolatile(cfg, 'imageMaxImages', undefined)
+  commitVolatile(wrapper, 'imageMaxImages', undefined)
+  assert.equal(adapter.config.profiles, nativeProfiles)
   assert.equal(adapter.current().profiles, nativeProfiles())
   assert.equal(adapter.config.profiles().get('alpha').maxRequestImageBytes, alphaBefore.maxRequestImageBytes)
   assert.equal(adapter.config.profiles().get('beta').requestImageMaxDimension, 1600)
@@ -324,12 +419,12 @@ test('installed pi-ai adapter applies native resize, byte and occurrence budgets
   // Four occurrences fit again after clearing; the same native path is used.
   const restoredTypes = await collect([imageMessage('m1'), imageMessage('m2'), imageMessage('m3'), imageMessage('m4')])
   assert.deepEqual(restoredTypes, okTypes)
-  assert.deepEqual(requestedTargets, [{ width: 2364, height: 1773, maxImageBytes: 786432, imageTargetBytes: 786432 }])
+  assert.deepEqual(requestedTargets, [nativeAlphaTarget])
 
   // Volatile refs are live: a later write changes the next operation, including a different allocation.
-  writeVolatile(cfg, 'imageBudgetMiB', 4)
-  writeVolatile(cfg, 'imageMaxImages', 2)
-  writeVolatile(cfg, 'imageMaxDimension', 800)
+  commitVolatile(wrapper, { imageBudgetMiB: 4, imageMaxImages: 2, imageMaxDimension: 800 })
+  await eventually(() => adapter.config.profiles !== nativeProfiles, 're-attach after clearing did not wrap')
+  await eventually(() => ctx.llm.imageRequestTarget('alpha', 'm1', ref).width === 800, 'live override did not reach next request')
   assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), { width: 800, height: 600, maxImageBytes: 157284, imageTargetBytes: 157284 })
   assert.equal(adapter.config.profiles().get('alpha').imageOffloadCountQuantum, 2)
 
@@ -337,12 +432,13 @@ test('installed pi-ai adapter applies native resize, byte and occurrence budgets
   await wrapper.fiber.dispose()
   wrapper = undefined
   assert.equal(adapter.config.profiles, nativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
   assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), nativeAlphaTarget)
   assert.deepEqual(ctx.llm.imageRequestTarget('beta', 'm1', ref), nativeBetaTarget)
   assert.deepEqual(ctx.llm.imageRequestTarget('deepseek', 'deepseek-chat', ref), deepseekBefore)
 })
 
-test('an adapter registered after the plugin is picked up by llm/adapters-updated and restored when removed', async (t) => {
+test('adapters registered or removed while active are handled, and while empty never get wrapped or listened', async (t) => {
   const { ctx, llmFiber } = await createLlm()
   let wrapper
   let piFiber
@@ -351,18 +447,63 @@ test('an adapter registered after the plugin is picked up by llm/adapters-update
     if (piFiber) await piFiber.dispose()
     await llmFiber.dispose()
   })
+  const baselineListeners = adapterListenerCount(ctx)
   wrapper = await mountPlugin(ctx, { imageMaxDimension: 640 })
+  await eventually(() => adapterListenerCount(ctx) === baselineListeners + 1, 'active override did not subscribe to adapter updates')
   piFiber = await mountPi(ctx, { alpha: alphaProvider() })
   const adapter = ctx.llm.registration('alpha').adapter
   assert.equal(adapter.config.profiles.__stripTimeContextImageBudget, true)
   assert.deepEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref), { width: 640, height: 480, maxImageBytes: 786432, imageTargetBytes: 786432 })
   const wrapped = adapter.config.profiles
+
+  // Clearing while the adapter lives restores it immediately and removes the adapter listener.
+  commitVolatile(wrapper, 'imageMaxDimension', undefined)
+  const restoredProfiles = adapter.config.profiles
+  assert.notEqual(restoredProfiles, wrapped)
+  assert.equal(restoredProfiles.__stripTimeContextImageBudget, undefined)
+  assert.equal(restoredProfiles().get('alpha').requestImageMaxDimension, undefined)
+  assert.notEqual(ctx.llm.imageRequestTarget('alpha', 'm1', ref).width, 640)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
   await piFiber.dispose()
   piFiber = undefined
-  assert.notEqual(adapter.config.profiles, wrapped)
-  assert.equal(adapter.config.profiles.__stripTimeContextImageBudget, undefined)
-  assert.equal(adapter.config.profiles().get('alpha').requestImageMaxDimension, undefined)
-  assert.deepEqual(adapter.imageRequestTarget('alpha', 'm1', ref), { width: 2364, height: 1773, maxImageBytes: 786432, imageTargetBytes: 786432 })
+  assert.equal(adapter.config.profiles, restoredProfiles)
+
+  // A route registered while empty stays native; activating later wraps it via initial refresh,
+  // and removing it while active restores its accessor without re-wrapping on later updates.
+  piFiber = await mountPi(ctx, { beta: alphaProvider() })
+  const lateAdapter = ctx.llm.registration('beta').adapter
+  const lateNativeProfiles = lateAdapter.config.profiles
+  await delay(20)
+  assert.equal(lateAdapter.config.profiles, lateNativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
+
+  commitVolatile(wrapper, 'imageMaxImages', 2)
+  await eventually(() => lateAdapter.config.profiles !== lateNativeProfiles, 'later-registered adapter was not wrapped')
+  assert.equal(lateAdapter.config.profiles().get('beta').maxRequestImages, 2)
+  assert.equal('requestImageMaxDimension' in lateAdapter.config.profiles().get('beta'), false)
+  assert.equal(adapterListenerCount(ctx), baselineListeners + 1)
+
+  const lateWrapped = lateAdapter.config.profiles
+  await piFiber.dispose()
+  piFiber = undefined
+  assert.equal(lateAdapter.config.profiles, lateNativeProfiles)
+  assert.equal(lateAdapter.config.profiles.__stripTimeContextImageBudget, undefined)
+  ctx.emit('llm/adapters-updated')
+  assert.equal(lateAdapter.config.profiles, lateNativeProfiles)
+  assert.notEqual(lateWrapped, lateNativeProfiles)
+
+  // Unload while active restores every remaining adapter and listener.
+  piFiber = await mountPi(ctx, { gamma: alphaProvider() })
+  const gammaAdapter = ctx.llm.registration('gamma').adapter
+  const gammaWrapped = gammaAdapter.config.profiles
+  assert.equal(gammaWrapped.__stripTimeContextImageBudget, true)
+  await wrapper.fiber.dispose()
+  wrapper = undefined
+  assert.notEqual(gammaAdapter.config.profiles, gammaWrapped)
+  assert.equal(gammaAdapter.config.profiles.__stripTimeContextImageBudget, undefined)
+  assert.equal(gammaAdapter.config.profiles().get('gamma').maxRequestImages, 50)
+  assert.equal(lateAdapter.config.profiles, lateNativeProfiles)
+  assert.equal(adapterListenerCount(ctx), baselineListeners)
 })
 
 function createHookHarness() {
@@ -443,7 +584,20 @@ function textOf(node) {
   return node?.props ? textOf(node.props.children) : ''
 }
 
-test('settings page has exactly three image inputs, sends set/unset ops, clears overrides, and validates input', async () => {
+function toggleComponentsOf(tree) {
+  const found = []
+  const visit = (node) => {
+    if (node === null || typeof node !== 'object') return
+    if (typeof node.type === 'function' && 'checked' in (node.props ?? {})) found.push(node)
+    const children = node.props?.children
+    if (Array.isArray(children)) children.forEach(visit)
+    else if (children !== undefined) visit(children)
+  }
+  visit(tree)
+  return found
+}
+
+test('settings page has three image inputs, set/unset and restore-native buttons, no image switch, and validation', async () => {
   const harness = createHookHarness()
   let definition
   const previousWindow = globalThis.window
@@ -502,6 +656,11 @@ test('settings page has exactly three image inputs, sends set/unset ops, clears 
   client.apply(ctx)
   assert.ok(dictionaries['settings.stripTimeContext'].zh.imageTitle)
   assert.ok(dictionaries['settings.stripTimeContext'].en.imageTitle)
+  const zhDict = dictionaries['settings.stripTimeContext'].zh
+  const enDict = dictionaries['settings.stripTimeContext'].en
+  for (const key of Object.keys(zhDict)) assert.equal(typeof enDict[key], 'string', `missing English label for ${key}`)
+  assert.equal(zhDict.imageResetNative, '恢复原生')
+  assert.equal(enDict.imageResetNative, 'Restore native')
   assert.equal(sectionSpec.id, 'strip-time-context')
   const face = sectionSpec.inject()
   assert.equal(typeof face.mutate, 'function')
@@ -517,13 +676,14 @@ test('settings page has exactly three image inputs, sends set/unset ops, clears 
   const inputs = () => nodesOf(harness.tree, 'input')
   const input = (field) => inputs().find((node) => node.props.id === `stc-${field}`)
   const button = () => nodesOf(harness.tree, 'button').find((node) => /保存|保存中/.test(textOf(node)))
+  const resetButton = () => nodesOf(harness.tree, 'button').find((node) => textOf(node) === '恢复原生')
   const status = () => nodesOf(harness.tree, 'span').map(textOf).join(' ')
   const change = (field, value) => {
     input(field).props.onChange({ target: { value } })
     harness.settle()
   }
-  const save = async () => {
-    const target = button()
+  const clickAction = async (target) => {
+    assert.ok(target, 'expected action button to be rendered')
     assert.equal(typeof target.props.onClick, 'function')
     target.props.onClick()
     for (let i = 0; i < 8; i++) {
@@ -531,11 +691,16 @@ test('settings page has exactly three image inputs, sends set/unset ops, clears 
       harness.settle()
     }
   }
+  const save = () => clickAction(button())
+  const saveReset = () => clickAction(resetButton())
 
   assert.equal(inputs().length, 3)
   assert.deepEqual(inputs().map((node) => node.props.id), ['stc-imageBudgetMiB', 'stc-imageMaxImages', 'stc-imageMaxDimension'])
   assert.deepEqual(inputs().map((node) => node.props.value), ['', '', ''])
   assert.equal(nodesOf(harness.tree, 'select').length, 0)
+  assert.equal(toggleComponentsOf(harness.tree).length, 2)
+  assert.ok(resetButton())
+  assert.equal(resetButton().props.disabled, false)
   assert.match(textOf(harness.tree), /pi-ai/)
   assert.match(input('imageBudgetMiB').props.placeholder, /继承/)
 
@@ -595,6 +760,7 @@ test('settings page has exactly three image inputs, sends set/unset ops, clears 
   assert.equal(input('imageMaxDimension').props.value, '600')
   assert.match(status(), /保存失败/)
   assert.deepEqual(snapshot.user, {})
+  mutateResult = true
 
   // A changed base (inherited) value is shown as placeholder, not written as an override.
   snapshot = { ...snapshot, base: { ...snapshot.base, imageMaxDimension: 2048 } }
@@ -602,4 +768,56 @@ test('settings page has exactly three image inputs, sends set/unset ops, clears 
   harness.settle()
   assert.match(input('imageMaxDimension').props.placeholder, /2048/)
   assert.deepEqual(snapshot.user, {})
+
+  // Restore native clears saved overrides and unsaved drafts in one saved mutation.
+  change('imageMaxDimension', '')
+  change('imageBudgetMiB', '5')
+  change('imageMaxImages', '12')
+  await save()
+  change('imageMaxDimension', '1234') // dirty draft, not saved yet
+  await saveReset()
+  assert.deepEqual(calls.at(-1).ops, [
+    { op: 'unset', path: ['imageBudgetMiB'] },
+    { op: 'unset', path: ['imageMaxImages'] },
+  ])
+  assert.deepEqual(snapshot.user, {})
+  assert.deepEqual(inputs().map((node) => node.props.value), ['', '', ''])
+  assert.match(status(), /已恢复原生图片预算/)
+
+  // With nothing saved, restore native only clears local drafts and skips a redundant write.
+  const beforeDraftOnly = calls.length
+  change('imageMaxDimension', '900')
+  await saveReset()
+  assert.equal(calls.length, beforeDraftOnly)
+  assert.deepEqual(inputs().map((node) => node.props.value), ['', '', ''])
+  assert.match(status(), /已恢复原生图片预算/)
+
+  // A refused restore-native write keeps stored overrides and restores the prior drafts.
+  change('imageBudgetMiB', '6')
+  await save()
+  change('imageMaxDimension', '777')
+  mutateResult = false
+  const beforeRefused = calls.length
+  await saveReset()
+  assert.equal(calls.length, beforeRefused + 1)
+  assert.deepEqual(snapshot.user, { imageBudgetMiB: 6 })
+  assert.equal(input('imageBudgetMiB').props.value, '6')
+  assert.equal(input('imageMaxDimension').props.value, '777')
+  assert.match(status(), /保存失败/)
+
+  mutateResult = true
+  await saveReset()
+  assert.deepEqual(snapshot.user, {})
+  assert.deepEqual(inputs().map((node) => node.props.value), ['', '', ''])
+  assert.match(status(), /已恢复原生图片预算/)
+
+  // English locale renders the same three inputs and Restore native button.
+  harness.mount(component, {
+    ...face,
+    useSettings: (selector) => selector(snapshot),
+    t: (key) => enDict[key] ?? key,
+  })
+  harness.settle()
+  assert.equal(inputs().length, 3)
+  assert.ok(nodesOf(harness.tree, 'button').some((node) => textOf(node) === 'Restore native'))
 })

@@ -165,18 +165,27 @@ function imageBudgetKey(overrides) {
   return `${overrides.totalBytes ?? ''}|${overrides.maxImages ?? ''}|${overrides.maxDimension ?? ''}`
 }
 
+function hasImageBudgetOverrides(config) {
+  return imageBudgetKey(resolveImageBudgetOverrides(config)) !== ''
+}
+
 /**
- * Install runtime-only overrides on the installed pi-ai adapter instances.
- * This is intentionally limited to the verified PiAiAdapter shape: its
- * `config.profiles` accessor is the single source used by native resizing,
- * budget checks, offload counting, pricing, and prepared calls. No network
- * interception or persistent provider configuration is involved.
+ * Attach runtime-only overrides on the installed pi-ai adapter instances for
+ * one active override session. When every image override is empty, returns a
+ * no-op disposer without touching `llm`, `llm.adapters`, adapter profiles, or
+ * `llm/adapters-updated`. Callers own detaching the session when the last
+ * override is cleared. This is intentionally limited to the verified
+ * PiAiAdapter shape: its `config.profiles` accessor is the single source used
+ * by native resizing, budget checks, offload counting, pricing, and prepared
+ * calls. No network interception or persistent provider configuration is
+ * involved.
  * @param ctx - Cordis context carrying `llm`.
  * @param config - plugin Config with live Volatile refs.
  * @param report - warning sink for unavailable or incompatible routes.
  * @returns disposer restoring every wrapped accessor.
  */
 export function installImageBudgetOverrides(ctx, config, report) {
+  if (!hasImageBudgetOverrides(config)) return () => {}
   const llm = ctx?.get?.('llm') ?? ctx?.llm
   if (llm === null || typeof llm !== 'object' || !(llm.adapters instanceof Map)) {
     report('image budget overrides are unavailable: the installed DSH does not expose the pi-ai adapter registry')
@@ -436,16 +445,48 @@ export function apply(ctx, config) {
     ctx.logger?.warn?.(`strip-time-context: ${message}`)
   }
 
-  // Image budget overrides are runtime-only and target only the installed
-  // pi-ai adapter's profile accessor. Attach lazily so this plugin keeps
-  // working when the llm service is absent or not yet loaded, and let the
-  // adapter-updated event pick up adapters registered later.
-  let disposeImageBudgetOverrides = () => {}
-  const offLlm = ctx.inject(['llm'], (child) => {
-    const dispose = installImageBudgetOverrides(child, config, report)
-    disposeImageBudgetOverrides = dispose
-    child.effect(() => dispose, 'strip-time-context: image budget overrides')
-  })
+  // Image budget overrides attach only while at least one image field is set.
+  // A Volatile ref exposes only `.get()`; Loader commits the new value into the
+  // stable ref and then emits `loader/volatile-update` on this plugin's fiber.
+  // Listening on our own ctx (not an inject child with another fiber) receives
+  // that instance-scoped event. While detached, neither `llm.adapters` nor
+  // `llm/adapters-updated` is touched; clearing the last field restores the
+  // original `profiles` function and removes the listener synchronously.
+  let imageSession
+  const releaseImageSession = (current) => {
+    current.closed = true
+    current.dispose?.()
+    current.dispose = undefined
+    const pending = current.fiber?.dispose?.()
+    if (pending && typeof pending.catch === 'function') {
+      pending.catch((error) => report(`image budget cleanup failed: ${errorMessage(error)}`))
+    }
+  }
+  const syncImageBudgets = () => {
+    if (stopped) return
+    if (!hasImageBudgetOverrides(config)) {
+      const current = imageSession
+      if (current === undefined) return
+      imageSession = undefined
+      releaseImageSession(current)
+      return
+    }
+    if (imageSession !== undefined) return
+    const current = { closed: false, dispose: undefined }
+    imageSession = current
+    current.fiber = ctx.inject(['llm'], (child) => {
+      if (current.closed || stopped) return
+      const dispose = installImageBudgetOverrides(child, config, report)
+      if (current.closed || stopped) {
+        dispose()
+        return
+      }
+      current.dispose = dispose
+      child.effect(() => dispose, 'strip-time-context: image budget overrides')
+    })
+  }
+  const offImageVolatile = ctx.on('loader/volatile-update', syncImageBudgets)
+  syncImageBudgets()
 
   const loadProxyLib = async () => {
     if (proxyLib === undefined) {
@@ -596,8 +637,15 @@ export function apply(ctx, config) {
   return async () => {
     stopped = true
     offCreated()
-    await offLlm?.dispose?.()
-    disposeImageBudgetOverrides()
+    offImageVolatile()
+    const current = imageSession
+    imageSession = undefined
+    if (current !== undefined) {
+      current.closed = true
+      current.dispose?.()
+      current.dispose = undefined
+      await current.fiber?.dispose?.()
+    }
     if (timer !== undefined) clearInterval(timer)
     for (const dispose of agentDisposers.values()) dispose()
     agentDisposers.clear()
