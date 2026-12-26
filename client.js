@@ -21,7 +21,17 @@ window.__ModuleLoader__.load({
     const zh = {
       nav: '请求调节',
       title: '请求调节',
-      intro: '控制 DSH 是否过滤自动注入的时间提醒、是否跟随 Windows 系统代理，并设置 pi-ai 路由的三项图片预算。',
+      intro: '管理中断恢复、工具严格模式、时间提示、系统代理和 pi-ai 图片预算。',
+      resumeTitle: '扩展继续生成',
+      retryAction: '恢复中断的生成',
+      retryWarning: '工具结果未知，请先核实操作是否完成。',
+      retryCancel: '取消',
+      retryConfirm: '已核实，继续',
+      retryUnsaved: '已开始恢复，但未确认保存，请勿重复操作。',
+      retryFailed: '未能确认恢复，请检查会话后重试',
+      resumeDescription: '原生未提供继续按钮时，为可恢复的中断显示 ▶。点击后忽略未完成的回复，保留工具结果，不发送“继续”指令。',
+      strictTitle: '关闭工具严格模式（Responses）',
+      strictDescription: '开启时，标准 OpenAI Responses 路由为普通函数工具显式发送 strict: false，避免上游自动将可选参数设为必填。关闭后沿用路由原设置。',
       stripTitle: '过滤时间提示',
       stripDescription: '开启后不再把 DSH 自动注入的 time-context 时间提醒发给模型。修改立即生效，仅影响之后的步骤。',
       proxyTitle: '跟随 Windows 系统代理',
@@ -61,7 +71,17 @@ window.__ModuleLoader__.load({
     const en = {
       nav: 'Request Tweaks',
       title: 'Request Tweaks',
-      intro: 'Control time-reminder filtering and Windows system proxy following, and set three image budgets for pi-ai routes.',
+      intro: 'Manage continuation, tool strictness, time reminders, the Windows proxy and pi-ai image budgets.',
+      resumeTitle: 'Extend continuation',
+      retryAction: 'Resume interrupted generation',
+      retryWarning: 'Tool outcome unknown. Check whether the operation completed first.',
+      retryCancel: 'Cancel',
+      retryConfirm: 'Verified, resume',
+      retryUnsaved: 'Resume started but saving is unconfirmed. Do not repeat.',
+      retryFailed: 'Could not confirm resumption. Check the session before retrying.',
+      resumeDescription: 'Show ▶ for recoverable interruptions without a native action. Discard unfinished output, retain tool results and resume without a new instruction.',
+      strictTitle: 'Disable strict tool mode (Responses)',
+      strictDescription: 'Send strict: false for regular function tools on standard OpenAI Responses routes to keep optional arguments optional. Turn off to inherit route settings.',
       stripTitle: 'Filter time reminders',
       stripDescription: 'When on, the time-context reminder DSH injects automatically is no longer sent to the model. Takes effect immediately for later steps.',
       proxyTitle: 'Follow the Windows system proxy',
@@ -327,6 +347,19 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: styles.hint }, t('proxyHint')),
         ),
+        ...[['resumeEnabled', 'resume'], ['disableToolStrict', 'strict']].map(([field, key]) =>
+          h('section', { key: field, style: styles.card },
+            h('div', { style: styles.row },
+              h('div', null,
+                h('div', { style: styles.title }, t(`${key}Title`)),
+                h('div', { style: styles.description }, t(`${key}Description`)),
+              ),
+              h(Toggle, {
+                checked: value?.[field] !== false, disabled: !ready || busyField !== null,
+                label: t(`${key}Title`), onChange: next => { void applyField(field, next) },
+              }),
+            ),
+          )),
         h('section', { style: styles.card },
           h('div', null,
             h('div', { style: styles.title }, t('imageTitle')),
@@ -365,12 +398,88 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // Keep the resume action separate from the native primary button. Unmounting
+    // this keyed control also drops any confirmation when the draft or turn changes.
+    function ResumeAction({ seq, unknown, execute, t, onActiveChange }) {
+      const inFlight = React.useRef(false)
+      const [phase, setPhase] = React.useState('ready')
+      React.useEffect(() => {
+        if (phase !== 'confirm' && phase !== 'unsaved') return
+        onActiveChange(true)
+        return () => onActiveChange(false)
+      }, [phase, onActiveChange])
+      const resume = async (confirmed) => {
+        if (inFlight.current) return
+        inFlight.current = true
+        setPhase('pending')
+        try {
+          const result = await execute(seq, confirmed)
+          if (result === 'accepted' || result === 'unsaved') {
+            setPhase(result)
+            return // keep locked until the new turn's projection arrives
+          }
+          setPhase(result === 'unknown' ? 'confirm' : 'error')
+        } catch {
+          setPhase('error')
+        }
+        inFlight.current = false
+      }
+      if (phase === 'confirm') return h('span', { role: 'group', style: { fontSize: 12 } },
+        h('span', { role: 'alert' }, t('retryWarning')),
+        h('button', { type: 'button', onClick: () => setPhase('ready') }, t('retryCancel')),
+        h('button', { type: 'button', onClick: () => resume(true) }, t('retryConfirm')),
+      )
+      if (phase === 'unsaved') return h('span', { role: 'alert' }, t('retryUnsaved'))
+      const label = t(phase === 'error' ? 'retryFailed' : 'retryAction')
+      return h('button', {
+        type: 'button', title: label, 'aria-label': label, disabled: inFlight.current,
+        onClick: () => unknown ? setPhase('confirm') : resume(false),
+        style: {
+          border: 0, borderRadius: '50%', width: 32, height: 32, flexShrink: 0,
+          color: 'var(--dsw-alias-label-on-color, white)',
+          background: 'var(--dsw-alias-button-info-fill, #2f6fed)',
+          cursor: inFlight.current ? 'default' : 'pointer',
+        },
+      }, phase === 'error' ? '!' : inFlight.current ? '…' : '▶')
+    }
+
+    function ResumeSeat({ useSettings, useAccess, useInput, useProjection, useSession, sessionId, locked, execute, t, onActiveChange }) {
+      const enabled = useSettings(s => s?.status === 'ready' && s.value?.resumeEnabled !== false)
+      const canSend = useAccess('session/prompt')
+      const canExecute = useAccess('commands/execute')
+      const ready = useSession(s => s.openState === 'open' && !s.running && !s.removed
+        && s.subagent === null && !s.pendingSubmissions.length && !s.awaitingFirstTurn)
+      const empty = useInput(s => s.phase === 'plain' && !s.draft.trim() && !s.attachmentIds.length && !s.queue.length)
+      const native = useProjection('conversationContinuation')
+      const inbox = useProjection('inbox')
+      const candidate = useProjection('requestTweaksContinuation')
+      if (!enabled || locked || !canSend || !canExecute || !ready || !empty || native !== null
+        || !inbox || inbox['next-turn'].length || inbox['next-step'].some(m => m?.source?.kind === 'user')
+        || !candidate || !Number.isSafeInteger(candidate.seq)) return null
+      return h(ResumeAction, { key: `${sessionId}:${candidate.seq}`, seq: candidate.seq, unknown: candidate.unknown, execute, t, onActiveChange })
+    }
+
     return {
       inject: ['slots', 'locale', 'configForms'],
       apply(ctx) {
         const t = ctx.locale.bind(NS)
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'strip-time-context: settings locale')
         const form = ctx.configForms.get(SETTINGS_NS)
+        ctx.inject?.(['remote', 'remote:commands', 'slots', 'configForms'], child => {
+          child.effect(() => child.configForms.whileServed([SETTINGS_NS], () => child.slots.inject('conversation.input.activity', () => child.slots.register({
+            name: 'conversation.input.activity', priority: 100, locale: NS,
+            inject: sessionId => ({
+              hooks: { settings: form },
+              execute: async (seq, confirmed) => {
+                const line = `/tweaks-resume ${seq}${confirmed ? ' confirm' : ''}`
+                const response = await child.remote.commands.execute(sessionId, line, [])
+                const result = response.ok && response.value?.result
+                if (result?.kind === 'success') return result.text ? 'unsaved' : 'accepted'
+                return result?.text === 'Verify the interrupted tool outcome before resuming.' ? 'unknown' : 'unavailable'
+              },
+            }),
+          }, ResumeSeat))), 'strip-time-context: resume interrupted turns')
+        })
         const face = () => ({
           hooks: { settings: form },
           setField: (field, value) => form.set(field, value),

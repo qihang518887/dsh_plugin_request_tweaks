@@ -74,6 +74,8 @@ export const Config = z.object({
   stripTimeContext: z.boolean().default(true).volatile(),
   /** Follow the Windows system proxy: use it when enabled and reachable, connect directly otherwise. */
   proxyEnabled: z.boolean().default(false).volatile(),
+  resumeEnabled: z.boolean().default(true).volatile(),
+  disableToolStrict: z.boolean().default(true).volatile(),
   /** Runtime-only pi-ai request image total budget, in MiB. Empty inherits each route's native value. */
   imageBudgetMiB: z.number().min(0.001).max(8589934591).volatile(),
   /** Runtime-only maximum retained image occurrences for pi-ai routes. Empty inherits the route value. */
@@ -165,13 +167,32 @@ function imageBudgetKey(overrides) {
   return `${overrides.totalBytes ?? ''}|${overrides.maxImages ?? ''}|${overrides.maxDimension ?? ''}`
 }
 
-function hasImageBudgetOverrides(config) {
-  return imageBudgetKey(resolveImageBudgetOverrides(config)) !== ''
+function hasPiOverrides(config) {
+  return config.disableToolStrict?.get() === true || imageBudgetKey(resolveImageBudgetOverrides(config)) !== ''
+}
+
+// Standard Responses omits strict unless this capability is advertised.
+// For ordinary DSH function tools pi-ai then emits strict:false. Do not
+// mutate the shared model catalog, schemas, or saved provider configuration.
+function nonStrictResponses(profiles) {
+  let result = profiles
+  for (const [id, profile] of profiles) {
+    const provider = profile?.piProvider
+    const models = provider?.getModels?.()
+    if (!Array.isArray(models)) continue
+    const needsFlag = m => m.api === 'openai-responses' && m.compat?.supportsStrictMode !== true
+    if (!models.some(needsFlag)) continue
+    const adjusted = models.map(m => needsFlag(m)
+      ? { ...m, compat: { ...m.compat, supportsStrictMode: true } } : m)
+    if (result === profiles) result = new Map(profiles)
+    result.set(id, { ...profile, piProvider: { ...provider, getModels: () => adjusted } })
+  }
+  return result
 }
 
 /**
  * Attach runtime-only overrides on the installed pi-ai adapter instances for
- * one active override session. When every image override is empty, returns a
+ * one active override session. When all pi-ai overrides are off, returns a
  * no-op disposer without touching `llm`, `llm.adapters`, adapter profiles, or
  * `llm/adapters-updated`. Callers own detaching the session when the last
  * override is cleared. This is intentionally limited to the verified
@@ -185,7 +206,7 @@ function hasImageBudgetOverrides(config) {
  * @returns disposer restoring every wrapped accessor.
  */
 export function installImageBudgetOverrides(ctx, config, report) {
-  if (!hasImageBudgetOverrides(config)) return () => {}
+  if (!hasPiOverrides(config)) return () => {}
   const llm = ctx?.get?.('llm') ?? ctx?.llm
   if (llm === null || typeof llm !== 'object' || !(llm.adapters instanceof Map)) {
     report('image budget overrides are unavailable: the installed DSH does not expose the pi-ai adapter registry')
@@ -250,10 +271,12 @@ export function installImageBudgetOverrides(ctx, config, report) {
       const wrapped = function wrappedPiAiProfiles() {
         const native = record.original.call(options)
         const overrides = resolveImageBudgetOverrides(config)
-        const key = imageBudgetKey(overrides)
+        const nonStrict = config.disableToolStrict?.get() === true
+        const key = (nonStrict ? 'non-strict:' : '') + imageBudgetKey(overrides)
         if (key === '') return native
         if (record.native === native && record.key === key) return record.result
-        const result = applyImageBudgetOverrides(native, overrides, warnIncompatible)
+        const budgets = applyImageBudgetOverrides(native, overrides, warnIncompatible)
+        const result = nonStrict && budgets instanceof Map ? nonStrictResponses(budgets) : budgets
         record.native = native
         record.key = key
         record.result = result
@@ -403,6 +426,17 @@ function probeProxy(url) {
  */
 export function apply(ctx, config) {
   const agentDisposers = new Map()
+  // Only the verified v4 session format supports this recovery path. Keep
+  // older installations on their own native conversation handling.
+  const installDir = path.join(installRoot, 'dsh')
+  const manifest = path.join(installDir, 'package.json')
+  if (fs.existsSync(manifest) && JSON.parse(fs.readFileSync(manifest, 'utf8')).version === '0.4.0-alpha.2') {
+    ctx.inject(['sessionProjections', 'sessionController', 'agents', 'sessions', 'commands'], async child => {
+      const [{ installResume }, { installBridge }] = await Promise.all([import('./resume.js'), import('./bridge.js')])
+      const resume = await installResume(child, () => config.resumeEnabled.get(), installDir)
+      installBridge(child, resume)
+    })
+  }
 
   // `agent/created` is a serial, scope-filtered event; a Host listener receives
   // it for every agent. Registering on `agent.ctx` scopes the effect to that
@@ -445,7 +479,7 @@ export function apply(ctx, config) {
     ctx.logger?.warn?.(`strip-time-context: ${message}`)
   }
 
-  // Image budget overrides attach only while at least one image field is set.
+  // Share a single accessor for model compatibility and image overrides.
   // A Volatile ref exposes only `.get()`; Loader commits the new value into the
   // stable ref and then emits `loader/volatile-update` on this plugin's fiber.
   // Listening on our own ctx (not an inject child with another fiber) receives
@@ -464,7 +498,7 @@ export function apply(ctx, config) {
   }
   const syncImageBudgets = () => {
     if (stopped) return
-    if (!hasImageBudgetOverrides(config)) {
+    if (!hasPiOverrides(config)) {
       const current = imageSession
       if (current === undefined) return
       imageSession = undefined

@@ -1,12 +1,12 @@
 {
   "name": "@local/strip-time-context",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "engines": {
-    "dsh": "^0.3.0-rc.3 || 0.4.0-alpha.1"
+    "dsh": "^0.3.0-rc.3 || 0.4.0-alpha.1 || 0.4.0-alpha.2"
   },
   "type": "module",
-  "description": "DSH Request Tweaks: control pi-ai image budgets, filter time reminders and follow the Windows system proxy.",
+  "description": "DSH Request Tweaks: resume interrupted turns, opt out of strict Responses tools, control pi-ai image budgets, filter time reminders and follow the Windows proxy.",
   "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "pi-ai", "image-budget", "windows-proxy", "time-context"],
   "repository": {
     "type": "git",
@@ -31,6 +31,8 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-settings-general",
         "@deepseek-ai/dsh-client-locale"
@@ -39,6 +41,8 @@
   },
   "files": [
     "index.js",
+    "resume.js",
+    "bridge.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

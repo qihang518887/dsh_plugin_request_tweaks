@@ -110,10 +110,73 @@ function alphaProvider(extra = {}) {
   }
 }
 
+test('Responses tool strict:false is on by default, reversible and independent of image settings', async t => {
+  const { ctx } = await createLlm()
+  t.after(() => ctx.fiber.dispose())
+  await mountPi(ctx, {
+    alpha: alphaProvider(),
+    beta: alphaProvider({ api: 'openai-completions' }),
+    gamma: alphaProvider({ compat: { supportsStrictMode: true } }),
+  })
+  const adapter = ctx.llm.registration('alpha').adapter
+  const native = adapter.config.profiles
+  const baseline = native()
+  const originalModel = baseline.get('alpha').piProvider.getModels()[0]
+  const target = adapter.imageRequestTarget('alpha', 'm1', ref)
+  const office = await importInstalled('dsh-tool-document/lib/index.js')
+  let registry
+  office.apply({ on() {}, effect: f => f(), tools: { include: r => { registry = r } }, agents: { list: () => [] } }, office.Config({}))
+  const tools = ['document_render', 'document_convert'].map(n => {
+    const { name, description, parameters } = registry.get(n)
+    return { name, description, parameters }
+  })
+  let captured
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    captured = JSON.parse(init?.body ?? await url.text()).tools
+    return new Response('synthetic', { status: 400 })
+  })
+  adapter.config.resolveApiKey = async () => 'synthetic'
+  async function request(provider = 'alpha') {
+    captured = undefined
+    const prepared = await adapter.prepareCall(provider, 'm1')
+    const messages = [llm.createUserMessage({ source: { kind: 'user', rpcId: 'test' }, content: [{ type: 'text', text: 'test' }] })]
+    for await (const _ of prepared.stream({ provider, model: 'm1', messages, tools })) { /* synthetic transport */ }
+    assert.equal(captured?.length, 2)
+    return captured
+  }
+  const before = await request()
+  const other = await request('beta')
+  const wrapper = await mountPlugin(ctx, {})
+  await eventually(() => adapter.config.profiles !== native)
+  const expected = before.map(tool => ({ ...tool, strict: false }))
+  assert.deepEqual(await request(), expected)
+  assert.deepEqual(expected.map(t => t.parameters.required), [['input'], ['input', 'format']])
+  assert.deepEqual(await request('beta'), other)
+  assert.equal(adapter.config.profiles().get('gamma'), baseline.get('gamma'))
+  assert.equal(adapter.config.profiles(), adapter.config.profiles())
+  assert.equal(adapter.imageRequestTarget('alpha', 'm1', ref).width, target.width)
+  commitVolatile(wrapper, 'imageMaxDimension', 500)
+  assert.deepEqual(await request(), expected)
+  commitVolatile(wrapper, 'disableToolStrict', false)
+  assert.deepEqual(await request(), before)
+  assert.equal(adapter.imageRequestTarget('alpha', 'm1', ref).width, 500)
+  commitVolatile(wrapper, 'imageMaxDimension', undefined)
+  assert.equal(adapter.config.profiles, native)
+  commitVolatile(wrapper, 'disableToolStrict', true)
+  await eventually(() => adapter.config.profiles !== native)
+  assert.deepEqual(await request(), expected)
+  await wrapper.fiber.dispose()
+  assert.equal(adapter.config.profiles, native)
+  assert.equal(native().get('alpha').piProvider.getModels()[0], originalModel)
+  assert.deepEqual(await request(), before)
+})
+
 test('Config accepts only the three optional budget fields and normalizes MiB to integer bytes', () => {
   const empty = plugin.Config({})
   assert.equal(empty.stripTimeContext.get(), true)
   assert.equal(empty.proxyEnabled.get(), false)
+  assert.equal(empty.resumeEnabled.get(), true)
+  assert.equal(empty.disableToolStrict.get(), true)
   assert.equal(empty.imageBudgetMiB.get(), undefined)
   assert.equal(empty.imageMaxImages.get(), undefined)
   assert.equal(empty.imageMaxDimension.get(), undefined)
@@ -170,7 +233,7 @@ test('compatibility checks skip malformed registries and adapters instead of fai
     get() { touched = true; throw new Error('ctx touched while all image budgets are empty') },
   })
   plugin.installImageBudgetOverrides(untouchedCtx, {}, report)()
-  plugin.installImageBudgetOverrides(untouchedCtx, plugin.Config({}), report)()
+  plugin.installImageBudgetOverrides(untouchedCtx, plugin.Config({ disableToolStrict: false }), report)()
   assert.equal(touched, false)
 
   const missing = plugin.installImageBudgetOverrides({ get: () => ({ adapters: null }), on: () => () => {} }, { imageMaxImages: 2 }, report)
@@ -274,7 +337,7 @@ test('pi-ai overrides attach only when non-empty, leave blank fields native, and
   assert.deepEqual(deepseekBefore, { width: 1512, height: 1134, maxImageBytes: 33554432, imageTargetBytes: 2097152 })
 
   // All three empty at startup: native function untouched and no adapter listener.
-  wrapper = await mountPlugin(ctx, {})
+  wrapper = await mountPlugin(ctx, { disableToolStrict: false })
   assert.equal(adapter.config.profiles, nativeProfiles)
   assert.equal(adapterListenerCount(ctx), baselineListeners)
 
@@ -448,7 +511,7 @@ test('adapters registered or removed while active are handled, and while empty n
     await llmFiber.dispose()
   })
   const baselineListeners = adapterListenerCount(ctx)
-  wrapper = await mountPlugin(ctx, { imageMaxDimension: 640 })
+  wrapper = await mountPlugin(ctx, { imageMaxDimension: 640, disableToolStrict: false })
   await eventually(() => adapterListenerCount(ctx) === baselineListeners + 1, 'active override did not subscribe to adapter updates')
   piFiber = await mountPi(ctx, { alpha: alphaProvider() })
   const adapter = ctx.llm.registration('alpha').adapter
@@ -698,7 +761,9 @@ test('settings page has three image inputs, set/unset and restore-native buttons
   assert.deepEqual(inputs().map((node) => node.props.id), ['stc-imageBudgetMiB', 'stc-imageMaxImages', 'stc-imageMaxDimension'])
   assert.deepEqual(inputs().map((node) => node.props.value), ['', '', ''])
   assert.equal(nodesOf(harness.tree, 'select').length, 0)
-  assert.equal(toggleComponentsOf(harness.tree).length, 2)
+  assert.equal(toggleComponentsOf(harness.tree).length, 4)
+  assert.match(textOf(harness.tree), /扩展继续生成/)
+  assert.match(textOf(harness.tree), /关闭工具严格模式/)
   assert.ok(resetButton())
   assert.equal(resetButton().props.disabled, false)
   assert.match(textOf(harness.tree), /pi-ai/)

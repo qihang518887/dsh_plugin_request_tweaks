@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Request Tweaks",
-    "description": "Filter automatic time reminders, follow the Windows system proxy, and limit image bytes, count and dimensions across pi-ai routes. Leave a limit blank to inherit each route’s settings."
+    "description": "Resume interrupted turns, opt out of strict Responses tools, filter time reminders, follow the Windows proxy and control pi-ai image budgets."
   }
 }

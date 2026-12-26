@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "请求调节",
-    "description": "过滤自动时间提示，跟随 Windows 系统代理，统一设置 pi-ai 请求的图片总预算、数量和最大边长。图片设置留空即沿用各路由原值。"
+    "description": "扩展中断恢复，关闭 Responses 工具严格模式，过滤时间提示，跟随 Windows 系统代理并设置 pi-ai 图片预算。"
   }
 }
