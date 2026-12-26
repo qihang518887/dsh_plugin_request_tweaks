@@ -94,7 +94,7 @@ test('mounted bundle: command resolves the stopped session and schedules one emp
   const wakes = []
   const agent = { id: session.id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] },
     runMaintenance: f => f(new AbortController().signal), followup: message => wakes.push(message) }
-  for (const [key, service] of Object.entries({ agents: { withoutInitiator: f => f() },
+  for (const [key, service] of Object.entries({ agents: { list: () => [], withoutInitiator: f => f() },
     sessions: { flush: async () => true }, sessionController: { resolveAgent: async () => ({ agent }) } })) {
     ctx.provide(key)
     ctx.set(key, service)

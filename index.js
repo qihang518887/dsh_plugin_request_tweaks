@@ -443,24 +443,24 @@ export function apply(ctx, config) {
   // agent, so the listener is disposed automatically when the agent leaves.
   // Unloading this plugin does NOT dispose registrations on another context,
   // so keep each disposer here as well and release them on our own teardown.
-  const offCreated = ctx.on('agent/created', ({ agent }) => {
-    const dispose = agent.ctx.effect(() => {
-      const off = agent.ctx.on(
-        'agent/pre-step',
-        async (_payload, next) => {
-          const decision = await next()
-          if (!config.stripTimeContext.get()) return decision
-          return stripTimeContext(decision)
-        },
-        { prepend: true },
-      )
-      return () => {
-        off()
-        agentDisposers.delete(agent)
-      }
-    })
-    agentDisposers.set(agent, dispose)
+  const attachTimeFilter = agent => {
+    if (agentDisposers.has(agent)) return
+    const off = agent.ctx.on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      return config.stripTimeContext.get() ? stripTimeContext(decision) : decision
+    }, { prepend: true })
+    const forget = agent.ctx.effect(() => () => { agentDisposers.delete(agent) }, 'forget time filter')
+    agentDisposers.set(agent, () => { off(); forget() })
+  }
+  ctx.on('agent/created', ({ agent }) => attachTimeFilter(agent))
+  // A hot-loaded plugin receives no creation event for existing Agents.
+  ctx.inject(['agents'], child => {
+    for (const agent of child.agents.list()) attachTimeFilter(agent)
   })
+  ctx.effect(() => () => {
+    for (const dispose of agentDisposers.values()) dispose()
+    agentDisposers.clear()
+  }, 'strip-time-context: release agent listeners')
 
   let stopped = false
   let timer
@@ -670,7 +670,6 @@ export function apply(ctx, config) {
 
   return async () => {
     stopped = true
-    offCreated()
     offImageVolatile()
     const current = imageSession
     imageSession = undefined
@@ -681,8 +680,6 @@ export function apply(ctx, config) {
       await current.fiber?.dispose?.()
     }
     if (timer !== undefined) clearInterval(timer)
-    for (const dispose of agentDisposers.values()) dispose()
-    agentDisposers.clear()
     if (ticking !== undefined) await ticking.catch(() => {})
     const last = active
     active = undefined
