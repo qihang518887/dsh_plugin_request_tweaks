@@ -32,6 +32,7 @@
 
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import net from 'node:net'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -429,8 +430,8 @@ export function apply(ctx, config) {
   // Only the verified v4 session format supports this recovery path. Keep
   // older installations on their own native conversation handling.
   const installDir = path.join(installRoot, 'dsh')
-  const manifest = path.join(installDir, 'package.json')
-  if (fs.existsSync(manifest) && JSON.parse(fs.readFileSync(manifest, 'utf8')).version === '0.4.0-alpha.2') {
+  const require = createRequire(path.join(installDir, 'package.json'))
+  if (require('@deepseek-ai/dsh-session').SESSION_FORMAT_VERSION === 4) {
     ctx.inject(['sessionProjections', 'sessionController', 'agents', 'sessions', 'commands'], async child => {
       const [{ installResume }, { installBridge }] = await Promise.all([import('./resume.js'), import('./bridge.js')])
       const resume = await installResume(child, () => config.resumeEnabled.get(), installDir)
