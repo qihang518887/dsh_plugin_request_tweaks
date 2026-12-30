@@ -2,13 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
-// Do not surface authentication, configuration or context-limit errors as
-// retriable. Native eligibility is checked independently, including at click.
-const transient = new Set([
-  'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'EMPTY_RESPONSE', 'STREAM_CLOSED',
-  'INVALID_TOOL_ARGUMENTS', 'LLM_STREAM_IDLE_TIMEOUT', 'MALFORMED_RESPONSE', 'PI_AI_ERROR',
-  'ABORTED', 'UNKNOWN',
-])
+// Manual continuation is offered for any error ending, including pre-attempt
+// failures (e.g. NO_ADAPTER) and non-transient codes after the user changes model
+// or configuration. Native eligibility is checked independently, including at click.
 
 const initial = {
   open: false, admitted: false, unknown: false, partial: null, pending: [],
@@ -63,7 +59,7 @@ function fold(state, event) {
       const reason = data.reason
       const stopped = reason.kind === 'interrupted'
         || (reason.kind === 'aborted' && ['user', 'disposed'].includes(reason.reason.kind))
-      const failed = reason.kind === 'error' && state.attempted && transient.has(reason.error.code)
+      const failed = reason.kind === 'error'
       if (!state.admitted || state.answered || state.pending.length || !(stopped || failed)) return initial
       return { ...initial, partial: state.partial, offer: { seq, unknown: state.unknown } }
     }
@@ -75,7 +71,8 @@ function projection(z) {
   const seq = z.number().int().nonnegative()
   const viewSchema = z.object({ seq, unknown: z.boolean() }).nullable()
   return {
-    key: 'requestTweaksContinuation', stateVersion: 1,
+    // v2 offers every error ending; skip v1 checkpoints that cached null for them.
+    key: 'requestTweaksContinuation', stateVersion: 2,
     stateSchema: z.object({
       open: z.boolean(), admitted: z.boolean(), unknown: z.boolean(), partial: seq.nullable(),
       pending: z.array(z.string()), attempted: z.boolean(), answered: z.boolean(), offer: viewSchema,

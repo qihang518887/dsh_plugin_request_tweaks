@@ -55,7 +55,7 @@ async function setup(t) {
     Session.fromData(new ArraySessionData({ header, events: [...events], inheritedEventCount: 0 }, ctx.sessionData),
       { mode: events.length ? 'restore' : 'create' })
   const session = make()
-  const state = { enabled: true, flush: true, native: null, wakes: [], fail: false }
+  const state = { enabled: true, flush: true, native: null, wakes: [], fail: false, definition: null }
   const agent = {
     session, status: 'idle', inbox: { nextTurn: [], nextStep: [] },
     runMaintenance: job => job(new AbortController().signal),
@@ -70,7 +70,7 @@ async function setup(t) {
   const plugin = ctx.plugin({ name: 'synthetic-resume', inject: ['sessionProjections'], async apply(child) {
     resume = await installResume({
       sessionProjections: {
-        register: def => child.sessionProjections.register(def),
+        register: def => { state.definition = def; return child.sessionProjections.register(def) },
         getProjections: () => ({ values: { conversationContinuation: state.native } }),
       },
       effect: child.effect.bind(child), agents: { withoutInitiator: run => run() },
@@ -80,7 +80,7 @@ async function setup(t) {
   await plugin
   t.after(() => plugin.dispose())
   const offer = (s = agent.session) => ctx.sessionProjections.getProjections(s, [key]).values[key]
-  return { agent, session, state, offer, make, run: (seq, confirm) => resume(agent.session.id, seq, confirm) }
+  return { ctx, agent, session, state, offer, make, run: (seq, confirm) => resume(agent.session.id, seq, confirm) }
 }
 
 test('mounted bundle: command resolves the stopped session and schedules one empty wake', async t => {
@@ -166,8 +166,8 @@ test('native offers, unfinished input, blocked and completed turns are not inter
   agent.status = 'running'
   assert.equal((await run(seq)).status, 'unavailable')
   agent.status = 'idle'
-  for (const reason of [{ kind: 'blocked' }, { kind: 'completed' }, { kind: 'max-tokens' },
-    { kind: 'aborted', reason: { kind: 'parent' } }, { kind: 'error', error: { code: 'INVALID_REQUEST' } }]) {
+  for (const reason of [{ kind: 'blocked' }, { kind: 'completed' }, { kind: 'max-tokens' }, { kind: 'forked' },
+    { kind: 'aborted', reason: { kind: 'parent' } }]) {
     const s = make(); begin(s); end(s, reason); assert.equal(offer(s), null)
   }
   const cold = make(); begin(cold); end(cold, { kind: 'aborted', reason: { kind: 'disposed' } })
@@ -216,6 +216,139 @@ test('crash repair preserves paired results and requires confirmation for unknow
   assert.deepEqual(messages.filter(m => m.role === 'tool').map(m => m.toolCallId), ['ok', 'lost'])
   assert.deepEqual(messages[2].content, text('done'))
   assert.equal(messages[3].isError, true)
+})
+
+test('error endings without an attempt or with non-transient codes offer one promptless manual resume', async t => {
+  const { session, agent, state, offer, make, run } = await setup(t)
+  const errors = [
+    { kind: 'error', error: { code: 'NO_ADAPTER', message: 'no adapter' } },
+    { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'bad request' } },
+    { kind: 'error', error: { code: 'AUTH', message: 'expired' } },
+    { kind: 'error', error: { message: 'unstructured failure' } },
+  ]
+  for (const reason of errors) {
+    for (const attempt of [false, true]) {
+      const s = make()
+      begin(s)
+      if (attempt) s.append('assistant/attempt', { ...position, stream: [] })
+      const seq = end(s, reason)
+      assert.deepEqual(offer(s), { seq, unknown: false }, JSON.stringify({ reason, attempt }))
+    }
+  }
+
+  begin(session)
+  const seq = end(session, { kind: 'error', error: { code: 'NO_ADAPTER', message: 'no adapter' } })
+  const surfaceBefore = [...session.surface.nodes]
+  state.native = seq
+  assert.equal((await run(seq)).status, 'unavailable')
+  state.native = null
+  agent.status = 'running'
+  assert.equal((await run(seq)).status, 'unavailable')
+  agent.status = 'idle'
+  agent.inbox.nextTurn.push(user())
+  assert.equal((await run(seq)).status, 'unavailable')
+  agent.inbox.nextTurn.length = 0
+  agent.inbox.nextStep.push(user())
+  assert.equal((await run(seq)).status, 'unavailable')
+  agent.inbox.nextStep.length = 0
+  assert.equal((await run(seq - 1)).status, 'unavailable')
+  assert.equal(state.wakes.length, 0)
+
+  assert.deepEqual(await run(seq), { status: 'accepted' })
+  assert.equal(state.wakes.length, 1)
+  assert.equal(state.wakes[0].source.kind, 'retry')
+  assert.deepEqual(state.wakes[0].content, [])
+  assert.deepEqual(session.surface.nodes, surfaceBefore)
+  assert.equal((await run(seq)).status, 'unavailable')
+  assert.equal(state.wakes.length, 1)
+
+  // Admit the wake the way agent-loop does, then check history and v4 validity.
+  session.append('turn/start', { turn: 2 })
+  session.append('step/start', { turn: 2, step: 1 })
+  session.append('user/message', state.wakes[0], append)
+  assert.equal(offer(), null)
+  assert.deepEqual(session.deriveMessages().map(m => m.content), [text('task'), []])
+  const events = await session.readEvents()
+  const decoder = codec.createDecoder(codec.encodeHeader(session.header, 0))
+  const restored = []
+  for (const event of events) decoder.decodeRow(JSON.parse(JSON.stringify(codec.encodeEvent(event))), {
+    emitRun() {}, emitEvent: event => restored.push(event),
+  })
+  assertReleasedV4Relationships({ header: session.header, events: restored, inheritedEventCount: 0 }, KNOWN_SESSION_EVENT_TYPES)
+  validateSessionLog(session.header, restored, 0)
+})
+
+test('error endings keep admission, answer and tool-pair protections', async t => {
+  const { make, offer } = await setup(t)
+  const failure = { kind: 'error', error: { code: 'SERVER', message: 'down' } }
+
+  const unadmitted = make()
+  unadmitted.append('turn/start', { turn: 1 })
+  unadmitted.append('step/start', position)
+  end(unadmitted, failure)
+  assert.equal(offer(unadmitted), null)
+
+  const answered = make()
+  begin(answered)
+  answered.append('assistant/message', { ...position, stream: [], message: llm.createAssistantMessage({
+    source: { provider: 'mock', model: 'local' }, content: text('done'),
+  }) }, append)
+  end(answered, failure)
+  assert.equal(offer(answered), null)
+
+  const pending = make()
+  begin(pending)
+  pending.append('assistant/message', { ...position, stream: [], message: llm.createAssistantMessage({
+    source: { provider: 'mock', model: 'local' },
+    content: [{ type: 'tool-call', id: 't1', name: 'save', arguments: {} }],
+  }) }, append)
+  end(pending, failure)
+  assert.equal(offer(pending), null)
+
+  // Completed tool results from an earlier step are kept and do not block.
+  const toolRound = make()
+  begin(toolRound)
+  toolRound.append('assistant/message', { ...position, stream: [], message: llm.createAssistantMessage({
+    source: { provider: 'mock', model: 'local' },
+    content: [{ type: 'tool-call', id: 't3', name: 'read', arguments: {} }],
+  }) }, append)
+  toolRound.append('tool/result', { ...position, message: llm.createToolResultMessage({
+    callId: 't3', content: text('kept result'), isError: false,
+  }) }, append)
+  toolRound.append('step/end', position)
+  toolRound.append('step/start', { turn: 1, step: 2 })
+  const toolSeq = end(toolRound, { kind: 'error', error: { code: 'NO_ADAPTER', message: 'no adapter' } })
+  assert.deepEqual(offer(toolRound), { seq: toolSeq, unknown: false })
+})
+
+test('stateVersion 2 skips stale v1 cached null offers and replays current checkpoints identically', async t => {
+  const { ctx, session, state, offer, make } = await setup(t)
+  begin(session)
+  const seq = end(session, { kind: 'error', error: { code: 'NO_ADAPTER', message: 'no adapter' } })
+  const events = await session.readEvents()
+  assert.equal(state.definition.stateVersion, 2)
+  const key = 'requestTweaksContinuation'
+
+  // A v1 row cached before upgrade holds offer: null at the log end, where
+  // suffix-only folding would never revisit turn/end.
+  const legacyRows = { [key]: {
+    ver: 1, seq,
+    val: { open: false, admitted: false, unknown: false, partial: null, pending: [], attempted: false, answered: false, offer: null },
+  } }
+  assert.equal(ctx.sessionData.states.decodeCheckpoint(legacyRows, [key]), undefined)
+  const staleTarget = make(session.header, events)
+  ctx.sessionData.states.restoreFromCheckpoint(staleTarget, legacyRows)
+  assert.deepEqual(offer(staleTarget), { seq, unknown: false })
+
+  // A current-version row at an earlier watermark plus suffix replay matches
+  // full replay over the same log.
+  let prefix = state.definition.init()
+  for (const event of events.slice(0, -1)) prefix = state.definition.apply(prefix, event)
+  const currentRows = { [key]: { ver: 2, seq: events.at(-2).seq, val: prefix } }
+  assert.equal(ctx.sessionData.states.decodeCheckpoint(currentRows, [key]).meta[key].seq, events.at(-2).seq)
+  const currentTarget = make(session.header, events)
+  ctx.sessionData.states.restoreFromCheckpoint(currentTarget, currentRows)
+  assert.deepEqual(offer(currentTarget), { seq, unknown: false })
 })
 
 for (const kind of ['jsonl', 'sqlite']) test(`${kind}: close and reopen interrupted session and masked history`, async t => {
