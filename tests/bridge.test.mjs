@@ -36,7 +36,7 @@ test('native command validates the sequence, binds the requested session and wri
   }
   assert.equal(f.calls.length, 0)
   assert.equal((await call('10')).value.result.kind, 'success')
-  assert.deepEqual(f.calls, [['synthetic', 10, false]])
+  assert.deepEqual(f.calls, [['synthetic', 10]])
   assert.ok(f.log.every(({ type }) => type === 'command/run' || type === 'command/done'))
   assert.equal(f.log.at(-2).type, 'command/run')
   assert.equal(f.log.at(-2).data.args, undefined)
@@ -75,10 +75,9 @@ async function mount(t) {
   }
   client.apply(ctx)
   const input = { phase: 'plain', draft: '', attachmentIds: [], queue: [] }
-  const session = { openState: 'open', subagent: null, running: false, pendingSubmissions: [] }
+  const session = { openState: 'open', subagent: null, running: false, inbox: { hasUnsettled: false } }
   const projections = {
     conversationContinuation: null, requestTweaksContinuation: { seq: 25, unknown: false },
-    inbox: { 'next-turn': [], 'next-step': [] },
   }
   const props = {
     ...spec.inject('synthetic'), sessionId: 'synthetic', useAccess: () => true, t: ctx.locale.bind(),
@@ -89,43 +88,37 @@ async function mount(t) {
   return Object.assign(f, { input, session, projections, form, props })
 }
 
-test('button yields to native retry, queue, draft, attachments, running state, blocked access and disabled config', async t => {
+test('button yields to native retry, queue, running state, blocked access and disabled config', async t => {
   const f = await mount(t)
   for (const [obj, key, value] of [
     [f.projections, 'conversationContinuation', 0], [f.projections, 'requestTweaksContinuation', null],
-    [f.projections.inbox, 'next-turn', [{}]], [f.projections.inbox, 'next-step', [{ source: { kind: 'user' } }]],
-    [f.input, 'draft', 'text'], [f.input, 'attachmentIds', ['id']], [f.input, 'phase', 'edit'], [f.input, 'queue', [{}]],
+    [f.session.inbox, 'hasUnsettled', true], [f.input, 'phase', 'submitting'],
     [f.session, 'running', true], [f.session, 'openState', 'opening'], [f.session, 'subagent', {}],
-    [f.session, 'pendingSubmissions', [{}]], [f.props, 'locked', true], [f.props, 'useAccess', () => false],
+    [f.session, 'awaitingFirstTurn', true], [f.props, 'locked', true], [f.props, 'useAccess', () => false],
     [f.form.value, 'resumeEnabled', false],
   ]) {
     const original = obj[key]; obj[key] = value
     assert.equal(f.render(), null, key)
     obj[key] = original
   }
+  f.input.draft = 'not sent'
+  f.input.attachmentIds = ['id']
   const button = f.render()
   assert.equal(button.children[0], '▶')
   await Promise.all([button.props.onClick(), button.props.onClick()])
-  assert.deepEqual(f.calls, [['synthetic', 25, false]])
+  assert.deepEqual(f.calls, [['synthetic', 25]])
+  assert.equal(f.input.draft, 'not sent')
+  assert.deepEqual(f.input.attachmentIds, ['id'])
   assert.equal(f.render().props.disabled, true)
 })
 
-test('unknown tool outcome requires a separate confirmation, including a fresh Host warning', async t => {
+test('unknown tool outcome warns before a single click and preserves persistence errors', async t => {
   const f = await mount(t)
   f.projections.requestTweaksContinuation.unknown = true
-  f.render().props.onClick()
-  const warning = f.render()
-  assert.equal(f.expanded, true)
-  assert.equal(f.calls.length, 0)
-  warning.children[1].props.onClick()
-  assert.equal(f.render().children[0], '▶')
-  assert.equal(f.expanded, false)
-  f.projections.requestTweaksContinuation.unknown = false
-  f.status = 'unknown'
-  await f.render().props.onClick()
-  assert.deepEqual(f.calls, [['synthetic', 25, false]])
   f.status = 'unsaved'
-  await f.render().children[2].props.onClick()
-  assert.deepEqual(f.calls.at(-1), ['synthetic', 25, true])
+  const button = f.render()
+  assert.match(button.props.title, /工具结果未知/)
+  await button.props.onClick()
+  assert.deepEqual(f.calls, [['synthetic', 25]])
   assert.equal(f.render().props.role, 'alert')
 })

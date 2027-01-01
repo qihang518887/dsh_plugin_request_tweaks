@@ -8,7 +8,7 @@ import { join } from 'node:path'
 
 const initial = {
   open: false, admitted: false, unknown: false, partial: null, pending: [],
-  attempted: false, answered: false, offer: null,
+  answered: false, offer: null,
 }
 
 // All facts come from the event log. No prompt, tool arguments or model output
@@ -28,14 +28,10 @@ function fold(state, event) {
   }
   switch (type) {
     case 'user/message':
-      if (surfaceOp !== 'append' || state.admitted) return state
-      return (data.source.kind === 'user' && data.content.length > 0)
-        || (data.source.kind === 'retry' && data.content.length === 0)
+      return surfaceOp === 'append' && data.source.kind !== 'runtime-context'
         ? { ...state, admitted: true } : state
     case 'step/start':
-      return { ...state, attempted: false }
-    case 'assistant/attempt':
-      return { ...state, attempted: true }
+      return { ...state, answered: false }
     case 'assistant/message': {
       const content = data.message.content
       const calls = content.filter(block => block.type === 'tool-call').map(block => block.id)
@@ -43,7 +39,7 @@ function fold(state, event) {
         // An interrupted generation may only discard text/reasoning. Anything
         // else is not a safe boundary, even if a newer runtime labels it so.
         if (content.some(block => block.type !== 'text' && block.type !== 'reasoning')) return initial
-        return { ...state, partial: seq, attempted: true }
+        return { ...state, partial: seq }
       }
       return { ...state, pending: [...state.pending, ...calls], answered: calls.length === 0 }
     }
@@ -71,11 +67,10 @@ function projection(z) {
   const seq = z.number().int().nonnegative()
   const viewSchema = z.object({ seq, unknown: z.boolean() }).nullable()
   return {
-    // v2 offers every error ending; skip v1 checkpoints that cached null for them.
-    key: 'requestTweaksContinuation', stateVersion: 2,
+    key: 'requestTweaksContinuation', stateVersion: 3,
     stateSchema: z.object({
       open: z.boolean(), admitted: z.boolean(), unknown: z.boolean(), partial: seq.nullable(),
-      pending: z.array(z.string()), attempted: z.boolean(), answered: z.boolean(), offer: viewSchema,
+      pending: z.array(z.string()), answered: z.boolean(), offer: viewSchema,
     }),
     init: () => initial, apply: fold,
     wire: { summary: false, viewSchema, view: state => state.offer },
@@ -89,50 +84,44 @@ export async function installResume(ctx, enabled, installDir = process.env.DSH_I
   const handle = await ctx.sessionProjections.register(projection(require('zod').z))
   const retry = () => createUserMessage({ content: [], source: { kind: 'retry', rpcId: randomUUID() } })
   const unavailable = { status: 'unavailable' }
-  const active = new Set()
+
   let closed = false
   ctx.effect(() => () => { closed = true }, 'request-tweaks: stop accepting resume requests')
 
-  return async (sessionId, seq, confirmed = false) => {
-    if (closed || !enabled() || !Number.isSafeInteger(seq) || seq < 0 || active.has(sessionId)) return unavailable
-    active.add(sessionId)
-    try {
-      return await ctx.agents.withoutInitiator(async () => {
-        const result = await ctx.sessionController.resolveAgent(sessionId)
-        if ('error' in result) return unavailable
-        const { agent } = result
-        const { session, inbox } = agent
-        if (agent.status !== 'idle' || session.id !== sessionId || session.header.origin === 'subagent') return unavailable
-        // Same exclusive admission gate used by DSH's own empty-prompt command.
-        // No await between rechecking the durable ending and queueing the wake.
-        const response = await agent.runMaintenance(async signal => {
-          if (closed || !enabled() || signal.aborted || inbox.nextTurn.length
-            || inbox.nextStep.some(m => m.source.kind === 'user' || m.source.kind === 'retry')) return unavailable
-          const native = ctx.sessionProjections.getProjections(session, ['conversationContinuation'])
-          if (native.error || native.values.conversationContinuation != null) return unavailable
-          const { offer, partial } = handle.stateOf(session)
-          if (offer?.seq !== seq) return unavailable
-          if (offer.unknown && confirmed !== true) return { status: 'unknown' }
-          const wake = retry()
-          if (partial !== null) {
-            if (session.surface.nodes.at(-1) !== partial) return unavailable
-            session.append('user/message', retry(), {
-              surfaceOp: { op: 'replace', startSeq: partial, endSeq: partial }, sourceEventSeqs: [partial],
-            })
-          }
-          agent.followup(wake)
-          return { status: 'accepted' }
-        })
-        if (response.status !== 'accepted') return response
-        // The wake has already been accepted. Never encourage a second click
-        // merely because the persistence acknowledgement failed.
-        try {
-          if (await ctx.sessions.flush(session)) return response
-        } catch { /* reported as unsaved below */ }
-        return { status: 'unsaved' }
+  return async (sessionId, seq) => {
+    if (closed || !enabled() || !Number.isSafeInteger(seq) || seq < 0) return unavailable
+    return ctx.agents.withoutInitiator(async () => {
+      const result = await ctx.sessionController.resolveAgent(sessionId)
+      if ('error' in result) return unavailable
+      const { agent } = result
+      const { session, inbox } = agent
+      if (agent.status !== 'idle' || session.id !== sessionId || session.header.origin === 'subagent') return unavailable
+      // Same exclusive admission gate used by DSH's own empty-prompt command.
+      // No await between rechecking the durable ending and queueing the wake.
+      const response = await agent.runMaintenance(async signal => {
+        if (closed || !enabled() || signal.aborted || inbox.nextTurn.length
+          || inbox.nextStep.some(m => m.source.kind === 'user' || m.source.kind === 'retry')) return unavailable
+        const native = ctx.sessionProjections.getProjections(session, ['conversationContinuation'])
+        if (native.error || native.values.conversationContinuation != null) return unavailable
+        const { offer, partial } = handle.stateOf(session)
+        if (offer?.seq !== seq) return unavailable
+        const wake = retry()
+        if (partial !== null) {
+          if (session.surface.nodes.at(-1) !== partial) return unavailable
+          session.append('user/message', retry(), {
+            surfaceOp: { op: 'replace', startSeq: partial, endSeq: partial }, sourceEventSeqs: [partial],
+          })
+        }
+        agent.followup(wake)
+        return { status: 'accepted' }
       })
-    } finally {
-      active.delete(sessionId)
-    }
+      if (response.status !== 'accepted') return response
+      // The wake has already been accepted. Never encourage a second click
+      // merely because the persistence acknowledgement failed.
+      try {
+        if (await ctx.sessions.flush(session)) return response
+      } catch { /* reported as unsaved below */ }
+      return { status: 'unsaved' }
+    })
   }
 }

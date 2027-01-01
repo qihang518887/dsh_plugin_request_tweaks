@@ -25,8 +25,6 @@ window.__ModuleLoader__.load({
       resumeTitle: '扩展继续生成',
       retryAction: '恢复中断的生成',
       retryWarning: '工具结果未知，请先核实操作是否完成。',
-      retryCancel: '取消',
-      retryConfirm: '已核实，继续',
       retryUnsaved: '已开始恢复，但未确认保存，请勿重复操作。',
       retryFailed: '未能确认恢复，请检查会话后重试',
       resumeDescription: '原生未提供继续按钮时，为可恢复的中断显示 ▶。点击后忽略未完成的回复，保留工具结果，不发送“继续”指令。',
@@ -75,8 +73,6 @@ window.__ModuleLoader__.load({
       resumeTitle: 'Extend continuation',
       retryAction: 'Resume interrupted generation',
       retryWarning: 'Tool outcome unknown. Check whether the operation completed first.',
-      retryCancel: 'Cancel',
-      retryConfirm: 'Verified, resume',
       retryUnsaved: 'Resume started but saving is unconfirmed. Do not repeat.',
       retryFailed: 'Could not confirm resumption. Check the session before retrying.',
       resumeDescription: 'Show ▶ for recoverable interruptions without a native action. Discard unfinished output, retain tool results and resume without a new instruction.',
@@ -399,48 +395,44 @@ window.__ModuleLoader__.load({
     }
 
     // Keep the resume action separate from the native primary button. Unmounting
-    // this keyed control also drops any confirmation when the draft or turn changes.
+    // the keyed control resets when the turn changes.
     function ResumeAction({ seq, unknown, execute, t, onActiveChange }) {
       const inFlight = React.useRef(false)
       const [phase, setPhase] = React.useState('ready')
       React.useEffect(() => {
-        if (phase !== 'confirm' && phase !== 'unsaved') return
+        if (phase !== 'unsaved') return
         onActiveChange(true)
         return () => onActiveChange(false)
       }, [phase, onActiveChange])
-      const resume = async (confirmed) => {
+      const resume = async () => {
         if (inFlight.current) return
         inFlight.current = true
         setPhase('pending')
         try {
-          const result = await execute(seq, confirmed)
+          const result = await execute(seq)
           if (result === 'accepted' || result === 'unsaved') {
             setPhase(result)
             return // keep locked until the new turn's projection arrives
           }
-          setPhase(result === 'unknown' ? 'confirm' : 'error')
+          setPhase('error')
         } catch {
           setPhase('error')
         }
         inFlight.current = false
       }
-      if (phase === 'confirm') return h('span', { role: 'group', style: { fontSize: 12 } },
-        h('span', { role: 'alert' }, t('retryWarning')),
-        h('button', { type: 'button', onClick: () => setPhase('ready') }, t('retryCancel')),
-        h('button', { type: 'button', onClick: () => resume(true) }, t('retryConfirm')),
-      )
+
       if (phase === 'unsaved') return h('span', { role: 'alert' }, t('retryUnsaved'))
-      const label = t(phase === 'error' ? 'retryFailed' : 'retryAction')
+      const label = (unknown ? t('retryWarning') + ' ' : '') + t(phase === 'error' ? 'retryFailed' : 'retryAction')
       return h('button', {
         type: 'button', title: label, 'aria-label': label, disabled: inFlight.current,
-        onClick: () => unknown ? setPhase('confirm') : resume(false),
+        onClick: resume,
         style: {
           border: 0, borderRadius: '50%', width: 32, height: 32, flexShrink: 0,
           color: 'var(--dsw-alias-label-on-color, white)',
           background: 'var(--dsw-alias-button-info-fill, #2f6fed)',
           cursor: inFlight.current ? 'default' : 'pointer',
         },
-      }, phase === 'error' ? '!' : inFlight.current ? '…' : '▶')
+      }, phase === 'error' ? '!' : inFlight.current ? '…' : unknown ? '⚠▶' : '▶')
     }
 
     function ResumeSeat({ useSettings, useAccess, useInput, useProjection, useSession, sessionId, locked, execute, t, onActiveChange }) {
@@ -448,14 +440,11 @@ window.__ModuleLoader__.load({
       const canSend = useAccess('session/prompt')
       const canExecute = useAccess('commands/execute')
       const ready = useSession(s => s.openState === 'open' && !s.running && !s.removed
-        && s.subagent === null && !s.pendingSubmissions.length && !s.awaitingFirstTurn)
-      const empty = useInput(s => s.phase === 'plain' && !s.draft.trim() && !s.attachmentIds.length && !s.queue.length)
+        && s.subagent === null && !s.inbox.hasUnsettled && !s.awaitingFirstTurn)
+      const idle = useInput(s => s.phase === 'plain')
       const native = useProjection('conversationContinuation')
-      const inbox = useProjection('inbox')
       const candidate = useProjection('requestTweaksContinuation')
-      if (!enabled || locked || !canSend || !canExecute || !ready || !empty || native !== null
-        || !inbox || inbox['next-turn'].length || inbox['next-step'].some(m => m?.source?.kind === 'user')
-        || !candidate || !Number.isSafeInteger(candidate.seq)) return null
+      if (!enabled || locked || !canSend || !canExecute || !ready || !idle || native !== null || !candidate) return null
       return h(ResumeAction, { key: `${sessionId}:${candidate.seq}`, seq: candidate.seq, unknown: candidate.unknown, execute, t, onActiveChange })
     }
 
@@ -470,12 +459,12 @@ window.__ModuleLoader__.load({
             name: 'conversation.input.activity', priority: 100, locale: NS,
             inject: sessionId => ({
               hooks: { settings: form },
-              execute: async (seq, confirmed) => {
-                const line = `/tweaks-resume ${seq}${confirmed ? ' confirm' : ''}`
+              execute: async seq => {
+                const line = `/tweaks-resume ${seq}`
                 const response = await child.remote.commands.execute(sessionId, line, [])
                 const result = response.ok && response.value?.result
                 if (result?.kind === 'success') return result.text ? 'unsaved' : 'accepted'
-                return result?.text === 'Verify the interrupted tool outcome before resuming.' ? 'unknown' : 'unavailable'
+                return 'unavailable'
               },
             }),
           }, ResumeSeat))), 'strip-time-context: resume interrupted turns')

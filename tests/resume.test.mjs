@@ -80,7 +80,7 @@ async function setup(t) {
   await plugin
   t.after(() => plugin.dispose())
   const offer = (s = agent.session) => ctx.sessionProjections.getProjections(s, [key]).values[key]
-  return { ctx, agent, session, state, offer, make, run: (seq, confirm) => resume(agent.session.id, seq, confirm) }
+  return { ctx, agent, session, state, offer, make, run: seq => resume(agent.session.id, seq) }
 }
 
 test('mounted bundle: command resolves the stopped session and schedules one empty wake', async t => {
@@ -178,7 +178,7 @@ test('native offers, unfinished input, blocked and completed turns are not inter
   assert.equal(state.wakes.length, 1)
 })
 
-test('started tools aborted during dispatch need confirmation, unlike unstarted tools', async t => {
+test('started tools aborted during dispatch flag uncertain outcomes, unlike unstarted tools', async t => {
   const { make, offer } = await setup(t)
   for (const code of ['ABORTED', 'ABORTED_BEFORE_DISPATCH', 'TOOL_NOT_STARTED']) {
     const s = make(); begin(s)
@@ -193,7 +193,7 @@ test('started tools aborted during dispatch need confirmation, unlike unstarted 
   }
 })
 
-test('crash repair preserves paired results and requires confirmation for unknown outcomes', async t => {
+test('crash repair preserves paired results and flags unknown outcomes', async t => {
   const { session, agent, make, offer, run, state } = await setup(t)
   begin(session)
   const calls = ['ok', 'lost'].map(id => ({ type: 'tool-call', id, name: 'save', arguments: {} }))
@@ -209,9 +209,8 @@ test('crash repair preserves paired results and requires confirmation for unknow
   agent.session = make(session.header, repaired)
   const { seq, unknown } = offer()
   assert.equal(unknown, true)
-  assert.equal((await run(seq)).status, 'unknown')
   assert.equal(state.wakes.length, 0)
-  assert.equal((await run(seq, true)).status, 'accepted')
+  assert.equal((await run(seq)).status, 'accepted')
   const messages = agent.session.deriveMessages()
   assert.deepEqual(messages.filter(m => m.role === 'tool').map(m => m.toolCallId), ['ok', 'lost'])
   assert.deepEqual(messages[2].content, text('done'))
@@ -285,6 +284,9 @@ test('error endings keep admission, answer and tool-pair protections', async t =
   const unadmitted = make()
   unadmitted.append('turn/start', { turn: 1 })
   unadmitted.append('step/start', position)
+  unadmitted.append('user/message', llm.createUserMessage({
+    content: text('context only'), source: { kind: 'runtime-context' },
+  }), append)
   end(unadmitted, failure)
   assert.equal(offer(unadmitted), null)
 
@@ -295,6 +297,18 @@ test('error endings keep admission, answer and tool-pair protections', async t =
   }) }, append)
   end(answered, failure)
   assert.equal(offer(answered), null)
+
+  const steered = make()
+  begin(steered)
+  steered.append('assistant/message', { ...position, stream: [], message: llm.createAssistantMessage({
+    source: { provider: 'mock', model: 'local' }, content: text('first answer'),
+  }) }, append)
+  steered.append('step/end', position)
+  steered.append('step/start', { turn: 1, step: 2 })
+  steered.append('user/message', user(), append)
+  steered.append('step/end', { turn: 1, step: 2 })
+  const seq = steered.append('turn/end', { turn: 1, reason: failure }).seq
+  assert.equal(offer(steered).seq, seq)
 
   const pending = make()
   begin(pending)
@@ -321,18 +335,18 @@ test('error endings keep admission, answer and tool-pair protections', async t =
   assert.deepEqual(offer(toolRound), { seq: toolSeq, unknown: false })
 })
 
-test('stateVersion 2 skips stale v1 cached null offers and replays current checkpoints identically', async t => {
+test('stateVersion 3 skips stale v2 cached null offers and replays current checkpoints identically', async t => {
   const { ctx, session, state, offer, make } = await setup(t)
   begin(session)
   const seq = end(session, { kind: 'error', error: { code: 'NO_ADAPTER', message: 'no adapter' } })
   const events = await session.readEvents()
-  assert.equal(state.definition.stateVersion, 2)
+  assert.equal(state.definition.stateVersion, 3)
   const key = 'requestTweaksContinuation'
 
-  // A v1 row cached before upgrade holds offer: null at the log end, where
+  // A v2 row cached before upgrade holds offer: null at the log end, where
   // suffix-only folding would never revisit turn/end.
   const legacyRows = { [key]: {
-    ver: 1, seq,
+    ver: 2, seq,
     val: { open: false, admitted: false, unknown: false, partial: null, pending: [], attempted: false, answered: false, offer: null },
   } }
   assert.equal(ctx.sessionData.states.decodeCheckpoint(legacyRows, [key]), undefined)
@@ -344,7 +358,7 @@ test('stateVersion 2 skips stale v1 cached null offers and replays current check
   // full replay over the same log.
   let prefix = state.definition.init()
   for (const event of events.slice(0, -1)) prefix = state.definition.apply(prefix, event)
-  const currentRows = { [key]: { ver: 2, seq: events.at(-2).seq, val: prefix } }
+  const currentRows = { [key]: { ver: 3, seq: events.at(-2).seq, val: prefix } }
   assert.equal(ctx.sessionData.states.decodeCheckpoint(currentRows, [key]).meta[key].seq, events.at(-2).seq)
   const currentTarget = make(session.header, events)
   ctx.sessionData.states.restoreFromCheckpoint(currentTarget, currentRows)
